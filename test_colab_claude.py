@@ -128,6 +128,38 @@ class TestRemoteSetup(unittest.TestCase):
             rs.ensure_model_pulled()
         mock_pull.assert_not_called()
 
+    def test_is_model_installed_matches_mixed_case_hf_tags(self):
+        """Regression test: Ollama lowercases HF repo names in /api/tags."""
+        tags = {
+            "models": [
+                {"name": "hf.co/mradermacher/gemma-4-26b-a4b-it-sompoa-heresy-i1-gguf:Q4_K_M"}
+            ]
+        }
+        self.assertTrue(
+            rs.is_model_installed(
+                "hf.co/mradermacher/gemma-4-26B-A4B-it-SOMPOA-heresy-i1-GGUF:Q4_K_M",
+                tags,
+            )
+        )
+        self.assertFalse(
+            rs.is_model_installed(
+                "hf.co/mradermacher/gemma-4-26B-A4B-it-SOMPOA-heresy-i1-GGUF:Q3_K_M",
+                tags,
+            )
+        )
+
+    def test_resolve_models_dir_uses_drive_when_mounted_else_falls_back(self):
+        with mock.patch.object(rs, "MODELS_DIR", "/content/drive/MyDrive/colab-claude-models"), \
+             mock.patch.object(rs.os.path, "isdir", return_value=True), \
+             mock.patch.object(rs.os, "makedirs") as mock_mkdir:
+            self.assertEqual(rs.resolve_models_dir(), "/content/drive/MyDrive/colab-claude-models")
+            mock_mkdir.assert_called_once()
+
+        with mock.patch.object(rs, "MODELS_DIR", "/content/drive/MyDrive/colab-claude-models"), \
+             mock.patch.object(rs.os.path, "isdir", return_value=False), \
+             mock.patch.object(sys, "stdout", io.StringIO()):
+            self.assertEqual(rs.resolve_models_dir(), "/root/.ollama/models")
+
 
 class TestColabClaude(unittest.TestCase):
     def test_pin_hash_and_verify(self):
@@ -144,8 +176,8 @@ class TestColabClaude(unittest.TestCase):
         self.assertEqual(cc.parse_dispatch_args(["--version"]), (False, None, {}, ["--version"]))
         self.assertEqual(cc.parse_dispatch_args(["482910"]), (True, "482910", {}, []))
         self.assertEqual(
-            cc.parse_dispatch_args(["482910", "--open", "--no-fallback", "--colab-gpu", "t4", "-p", "hi"]),
-            (True, "482910", {"open_browser": True, "allow_fallback": False, "gpu": "T4"}, ["-p", "hi"]),
+            cc.parse_dispatch_args(["482910", "--open", "--no-fallback", "--no-drive-cache", "--colab-gpu", "t4", "-p", "hi"]),
+            (True, "482910", {"open_browser": True, "allow_fallback": False, "drive_cache": False, "gpu": "T4"}, ["-p", "hi"]),
         )
         self.assertEqual(cc.parse_dispatch_args(["--pin", "bad"]), (True, "bad", {}, []))
 
@@ -230,6 +262,16 @@ class TestColabClaude(unittest.TestCase):
         with mock.patch.object(cc.subprocess, "run", return_value=fake):
             url = cc.get_colab_url(["colab"], "claude-gpu", open_browser=False)
         self.assertTrue(url and url.startswith("https://colab.research.google.com/"))
+
+    def test_mount_google_drive_success_and_graceful_fallback(self):
+        with mock.patch.object(cc.subprocess, "run", return_value=mock.Mock(returncode=0)), \
+             mock.patch.object(sys, "stdout", io.StringIO()):
+            self.assertTrue(cc.mount_google_drive(["colab"], "claude-gpu"))
+
+        with mock.patch.object(cc.subprocess, "run", return_value=mock.Mock(returncode=1)), \
+             mock.patch.object(sys, "stdout", io.StringIO()), \
+             mock.patch.object(sys, "stderr", io.StringIO()):
+            self.assertFalse(cc.mount_google_drive(["colab"], "claude-gpu"))
 
     def test_dispatch_invalid_pin_never_runs_real_claude(self):
         fake_cfg = {

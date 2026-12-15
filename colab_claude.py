@@ -64,6 +64,8 @@ def _default_config() -> dict:
         "fallback_context": 16384,
         "retry_attempts": 2,
         "retry_delay_s": 5,
+        "drive_cache": True,
+        "drive_models_path": "/content/drive/MyDrive/colab-claude-models",
         "open_browser": False,
         "session_name": "claude-gpu",
         "local_port": 11435,
@@ -460,6 +462,18 @@ def get_colab_url(colab_cmd: list[str], session_name: str, *, open_browser: bool
     return (res.stdout or "").strip() or None
 
 
+def mount_google_drive(colab_cmd: list[str], session_name: str) -> bool:
+    """Mounts Google Drive on the Colab VM so Ollama models persist across sessions."""
+    log("Mounting Google Drive (/content/drive) for persistent model cache...")
+    log("(First time only: approve Drive access in browser if prompted, then press Enter.)")
+    res = subprocess.run([*colab_cmd, "drivemount", "-s", session_name, "/content/drive"])
+    if res.returncode == 0:
+        log("Google Drive mounted! Cached models will be reused without re-downloading.")
+        return True
+    err("Warning: Google Drive mount failed — falling back to temporary Colab VM disk for this run.")
+    return False
+
+
 def install_windows_close_handler(callback) -> object | None:
     if not IS_WIN:
         return None
@@ -532,6 +546,7 @@ def launch_colab_session(
     context_length: int,
     open_browser: bool,
     allow_fallback: bool,
+    use_drive_cache: bool,
     extra_claude_args: list[str],
 ) -> int:
     run_id = uuid.uuid4().hex[:8]
@@ -622,8 +637,8 @@ def launch_colab_session(
             err("Could not allocate a Colab GPU runtime.")
             return 1
 
-        # Phase 2: Live Colab Browser URL
-        phase(2, 5, "Live Colab Session Link")
+        # Phase 2: Live Colab Browser URL + Persistent Google Drive Cache
+        phase(2, 5, "Live Colab Link & Persistent Model Cache")
         live_url = get_colab_url(colab_cmd, session_name, open_browser=open_browser)
         if live_url:
             log(f"Watch this live Colab {active_gpu} VM in your browser:")
@@ -633,25 +648,34 @@ def launch_colab_session(
         else:
             log("Session active (browser URL unavailable; run `colab-claude url` to retry).")
 
-        # Phase 3: Bootstrap Ollama + Stream Model Download
-        phase(3, 5, f"Bootstrapping {active_gpu} VM & Downloading '{active_model}'")
+        models_dir_env = ""
+        if use_drive_cache:
+            if mount_google_drive(colab_cmd, session_name):
+                models_dir_env = str(
+                    cfg.get("drive_models_path") or "/content/drive/MyDrive/colab-claude-models"
+                )
+        else:
+            log("Google Drive cache disabled for this run (--no-drive-cache); using temporary VM disk.")
+
+        # Phase 3: Bootstrap Ollama + Stream Model Download (or Reuse Drive Cache)
+        phase(3, 5, f"Bootstrapping {active_gpu} VM & Loading '{active_model}'")
         t_setup = time.monotonic()
-        setup_res = subprocess.run(
-            [
-                *colab_cmd,
-                "exec",
-                "-s",
-                session_name,
-                "--timeout",
-                "0",
-                "--env",
-                f"COLAB_CLAUDE_MODEL={active_model}",
-                "--env",
-                f"COLAB_CLAUDE_CONTEXT={active_ctx}",
-                "-f",
-                str(REMOTE_SETUP_SCRIPT),
-            ]
-        )
+        exec_cmd = [
+            *colab_cmd,
+            "exec",
+            "-s",
+            session_name,
+            "--timeout",
+            "0",
+            "--env",
+            f"COLAB_CLAUDE_MODEL={active_model}",
+            "--env",
+            f"COLAB_CLAUDE_CONTEXT={active_ctx}",
+        ]
+        if models_dir_env:
+            exec_cmd.extend(["--env", f"COLAB_CLAUDE_MODELS_DIR={models_dir_env}"])
+        exec_cmd.extend(["-f", str(REMOTE_SETUP_SCRIPT)])
+        setup_res = subprocess.run(exec_cmd)
         if setup_res.returncode != 0:
             state["error"] = f"remote_setup exited with {setup_res.returncode}"
             err("Remote Ollama/model setup failed (see output above).")
@@ -694,6 +718,7 @@ def launch_colab_session(
         )
         state["tunnel_proc"] = tunnel_proc
 
+        resolved_model = active_model
         deadline = time.time() + 45.0
         while time.time() < deadline:
             if tunnel_proc.poll() is not None:
@@ -704,6 +729,10 @@ def launch_colab_session(
             tags = fetch_ollama_tags(local_port)
             if tags is not None:
                 models = [m.get("name", "") for m in tags.get("models", [])]
+                for m_name in models:
+                    if m_name.lower() == active_model.lower():
+                        resolved_model = m_name
+                        break
                 log(f"Tunnel connected! Remote Ollama models visible locally: {', '.join(models) or '(none)'}")
                 break
             time.sleep(0.5)
@@ -713,7 +742,7 @@ def launch_colab_session(
             return 1
 
         # Phase 5: Launch Local Claude Code
-        phase(5, 5, f"Launching Claude Code ({active_gpu} | {active_model} | ctx={active_ctx})")
+        phase(5, 5, f"Launching Claude Code ({active_gpu} | {resolved_model} | ctx={active_ctx})")
         log(f"Endpoint: http://127.0.0.1:{local_port} | GPU auto-stops when you exit Claude Code.")
         log("In another terminal you can run `colab-claude logs` or `colab-claude url --open` anytime.")
 
@@ -728,7 +757,7 @@ def launch_colab_session(
             a == "--model" or a.startswith("--model=") for a in extra_claude_args
         )
         if not has_model_flag:
-            claude_args.extend(["--model", active_model])
+            claude_args.extend(["--model", resolved_model])
         claude_args.extend(extra_claude_args)
 
         prev_sigint = signal.getsignal(signal.SIGINT)
@@ -833,6 +862,9 @@ def parse_dispatch_args(argv: list[str]) -> tuple[bool, str | None, dict, list[s
         elif arg == "--no-fallback":
             overrides["allow_fallback"] = False
             i += 1
+        elif arg == "--no-drive-cache":
+            overrides["drive_cache"] = False
+            i += 1
         else:
             passthrough.append(arg)
             i += 1
@@ -865,6 +897,7 @@ def cmd_dispatch(argv: list[str]) -> int:
     gpu = overrides.get("gpu", cfg["gpu"])
     context_length = int(overrides.get("context_length", cfg["context_length"]))
     open_browser = bool(overrides.get("open_browser", cfg.get("open_browser", False)))
+    use_drive_cache = bool(overrides.get("drive_cache", cfg.get("drive_cache", True)))
     # Disable automatic fallback if the user explicitly requested a specific --colab-gpu
     default_fallback = "gpu" not in overrides
     allow_fallback = bool(overrides.get("allow_fallback", default_fallback))
@@ -876,6 +909,7 @@ def cmd_dispatch(argv: list[str]) -> int:
         context_length=context_length,
         open_browser=open_browser,
         allow_fallback=allow_fallback,
+        use_drive_cache=use_drive_cache,
         extra_claude_args=passthrough,
     )
 
@@ -986,6 +1020,7 @@ def cmd_status() -> int:
     print(f"Primary model  : {cfg['model']}")
     print(f"Fallback GPU   : {cfg.get('fallback_gpu') or 'disabled'} (ctx={cfg.get('fallback_context')})")
     print(f"Fallback model : {cfg.get('fallback_model') or '(same)'}")
+    print(f"Drive cache    : {cfg.get('drive_cache', True)} ({cfg.get('drive_models_path')})")
     print(f"Auto-open Colab: {cfg.get('open_browser', False)}")
     print(f"Session name   : {cfg['session_name']} | Local port: {cfg['local_port']}")
     print("")
@@ -1022,6 +1057,8 @@ def cmd_config(args: argparse.Namespace) -> int:
         "fallback_model": args.fallback_model,
         "fallback_context": args.fallback_context,
         "retry_attempts": args.retries,
+        "drive_cache": args.drive_cache,
+        "drive_models_path": args.drive_path,
         "open_browser": args.open_browser,
         "local_port": args.port,
         "session_name": args.session,
@@ -1136,6 +1173,8 @@ def main() -> int:
     p_cfg.add_argument("--fallback-model", help="Fallback model when falling back to smaller GPU")
     p_cfg.add_argument("--fallback-context", type=int, help="Fallback context length (default: 16384)")
     p_cfg.add_argument("--retries", type=int, help="Retry count on HTTP 503 before fallback (default: 2)")
+    p_cfg.add_argument("--drive-cache", type=_parse_bool, help="Persist Ollama models in Google Drive (true/false)")
+    p_cfg.add_argument("--drive-path", help="Google Drive folder for cached models (default: /content/drive/MyDrive/colab-claude-models)")
     p_cfg.add_argument("--open-browser", type=_parse_bool, help="Auto-open live Colab URL in browser (true/false)")
     p_cfg.add_argument("--port", type=int, help="Preferred local tunnel port (default: 11435)")
     p_cfg.add_argument("--session", help="Colab session name (default: claude-gpu)")

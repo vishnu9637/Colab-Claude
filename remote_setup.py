@@ -22,6 +22,7 @@ import urllib.request
 
 MODEL = os.environ.get("COLAB_CLAUDE_MODEL", "qwen3:8b").strip()
 CONTEXT_LENGTH = os.environ.get("COLAB_CLAUDE_CONTEXT", "32768").strip()
+MODELS_DIR = os.environ.get("COLAB_CLAUDE_MODELS_DIR", "").strip()
 OLLAMA_HOST = "127.0.0.1:11434"
 BASE_URL = f"http://{OLLAMA_HOST}"
 TAGS_URL = f"{BASE_URL}/api/tags"
@@ -142,13 +143,33 @@ def report_vm_telemetry() -> None:
             log("WARNING: nvidia-smi did not report an active GPU.")
 
     try:
-        usage = shutil.disk_usage("/")
+        cache_dir = resolve_models_dir()
+        target = cache_dir if os.path.exists(cache_dir) else "/"
+        usage = shutil.disk_usage(target)
         log(
-            f"Disk (/): {format_bytes(usage.free)} free of {format_bytes(usage.total)} "
-            f"(model cache dir: /root/.ollama/models)"
+            f"Storage ({cache_dir}): {format_bytes(usage.free)} free of {format_bytes(usage.total)}"
         )
     except OSError:
         pass
+
+
+def resolve_models_dir() -> str:
+    """Returns persistent Google Drive models dir when mounted, else local VM path."""
+    if MODELS_DIR:
+        drive_root = "/content/drive/MyDrive"
+        if os.path.isdir(drive_root):
+            os.makedirs(MODELS_DIR, exist_ok=True)
+            return MODELS_DIR
+        log(f"WARNING: Google Drive not mounted at {drive_root}; falling back to local VM disk.")
+    return "/root/.ollama/models"
+
+
+def is_model_installed(model: str, tags: dict | None) -> bool:
+    """Case-insensitive match against Ollama /api/tags (handles HF mixed-case repo names)."""
+    installed = {str(m.get("name", "")).strip().lower() for m in (tags or {}).get("models", [])}
+    target = model.strip().lower()
+    candidates = {target, f"{target}:latest"} if ":" not in target else {target}
+    return bool(installed & candidates)
 
 
 def fetch_tags(timeout: float = 2.0):
@@ -190,11 +211,16 @@ def ensure_ollama_running() -> None:
         log("Ollama server is already running on 127.0.0.1:11434.")
         return
 
-    log(f"Starting Ollama server (context={CONTEXT_LENGTH}, flash_attn=1, kv_cache=q8_0)...")
+    models_dir = resolve_models_dir()
+    log(
+        f"Starting Ollama server (context={CONTEXT_LENGTH}, flash_attn=1, "
+        f"kv_cache=q8_0, models={models_dir})..."
+    )
     env = os.environ.copy()
     env.update(
         {
             "OLLAMA_HOST": OLLAMA_HOST,
+            "OLLAMA_MODELS": models_dir,
             "OLLAMA_CONTEXT_LENGTH": CONTEXT_LENGTH,
             "OLLAMA_FLASH_ATTENTION": "1",
             "OLLAMA_KV_CACHE_TYPE": "q8_0",
@@ -294,14 +320,13 @@ def pull_model_via_api(model: str) -> None:
 
 def ensure_model_pulled() -> None:
     tags = fetch_tags(timeout=5.0) or {}
-    installed = {m.get("name", "") for m in tags.get("models", [])}
-    candidates = {MODEL, f"{MODEL}:latest"} if ":" not in MODEL else {MODEL}
-    if installed & candidates:
-        log(f"Model '{MODEL}' is already cached on this Colab VM.")
+    models_dir = resolve_models_dir()
+    if is_model_installed(MODEL, tags):
+        log(f"Model '{MODEL}' is already cached at {models_dir} — skipping download!")
         return
 
     t0 = time.monotonic()
-    log(f"Downloading model '{MODEL}' to Colab VM (/root/.ollama/models)...")
+    log(f"Downloading model '{MODEL}' to {models_dir} (cached for future sessions)...")
     pull_model_via_api(MODEL)
     elapsed = time.monotonic() - t0
     log(f"Model '{MODEL}' download complete in {format_eta(elapsed)}.")
