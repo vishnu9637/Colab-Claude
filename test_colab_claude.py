@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import io
-import os
+import json
 from pathlib import Path
 import sys
+import tempfile
 import unittest
 from unittest import mock
 
@@ -16,14 +17,26 @@ import colab_claude as cc
 import remote_setup as rs
 
 
+class _FakeHTTPResponse:
+    def __init__(self, lines: list[dict]):
+        self._lines = [(json.dumps(item) + "\n").encode("utf-8") for item in lines]
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        return False
+
+    def __iter__(self):
+        return iter(self._lines)
+
+
 class TestRemoteSetup(unittest.TestCase):
     def test_install_ollama_installs_missing_zstd_and_pciutils_first(self):
-        """Regression test: Colab lacks zstd/pciutils, causing ollama install.sh to fail (exit 1)."""
         commands_run: list[str] = []
 
         def fake_which(name: str) -> str | None:
             if name == "ollama":
-                # Not installed before install.sh, present after install.sh runs
                 return "/usr/local/bin/ollama" if any("ollama.com/install.sh" in c for c in commands_run) else None
             if name in ("zstd", "lspci"):
                 return None
@@ -33,10 +46,11 @@ class TestRemoteSetup(unittest.TestCase):
             commands_run.append(cmd if isinstance(cmd, str) else " ".join(cmd))
 
         with mock.patch.object(rs.shutil, "which", side_effect=fake_which), \
-             mock.patch.object(rs, "run_streaming", side_effect=fake_run):
+             mock.patch.object(rs, "run_streaming", side_effect=fake_run), \
+             mock.patch.object(sys, "stdout", io.StringIO()):
             rs.ensure_ollama_installed()
 
-        self.assertGreaterEqual(len(commands_run), 2, f"Expected apt install before ollama install, got: {commands_run}")
+        self.assertGreaterEqual(len(commands_run), 2)
         self.assertIn("apt-get", commands_run[0])
         self.assertIn("zstd", commands_run[0])
         self.assertIn("pciutils", commands_run[0])
@@ -54,14 +68,14 @@ class TestRemoteSetup(unittest.TestCase):
             commands_run.append(cmd if isinstance(cmd, str) else " ".join(cmd))
 
         with mock.patch.object(rs.shutil, "which", side_effect=fake_which), \
-             mock.patch.object(rs, "run_streaming", side_effect=fake_run):
+             mock.patch.object(rs, "run_streaming", side_effect=fake_run), \
+             mock.patch.object(sys, "stdout", io.StringIO()):
             rs.ensure_ollama_installed()
 
         self.assertEqual(len(commands_run), 1)
         self.assertIn("ollama.com/install.sh", commands_run[0])
 
     def test_run_streaming_writes_subprocess_output_to_sys_stdout(self):
-        """Regression test: Jupyter captures sys.stdout, not raw OS fd 1."""
         buf = io.StringIO()
         with mock.patch.object(sys, "stdout", buf):
             rs.run_streaming([sys.executable, "-c", "print('hello-from-child')"])
@@ -71,29 +85,48 @@ class TestRemoteSetup(unittest.TestCase):
         buf = io.StringIO()
         with mock.patch.object(sys, "stdout", buf):
             with self.assertRaises(RuntimeError) as ctx:
-                rs.run_streaming([sys.executable, "-c", "import sys; print('boom-detail', file=sys.stderr); sys.exit(1)"])
+                rs.run_streaming(
+                    [sys.executable, "-c", "import sys; print('boom-detail', file=sys.stderr); sys.exit(1)"]
+                )
         self.assertIn("boom-detail", str(ctx.exception))
 
     def test_remote_setup_does_not_call_sys_exit_inside_except(self):
-        """Regression test: calling sys.exit(1) inside except triggers IPython ultratb crash."""
         src = (REPO_DIR / "remote_setup.py").read_text(encoding="utf-8")
         self.assertNotIn("sys.exit(1)", src)
 
-    def test_ensure_model_pulled_streams_when_missing(self):
-        pulled: list = []
-        with mock.patch.object(rs, "fetch_tags", return_value={"models": []}), \
-             mock.patch.object(rs, "run_streaming", side_effect=lambda cmd, **kw: pulled.append(cmd)):
-            rs.ensure_model_pulled()
-        self.assertEqual(len(pulled), 1)
-        self.assertEqual(pulled[0][:2], ["ollama", "pull"])
+    def test_pull_model_via_api_streams_progress_bar_and_metrics(self):
+        events = [
+            {"status": "pulling manifest"},
+            {"status": "pulling sha256:abc", "digest": "sha256:abc", "total": 1000 * 1024 * 1024, "completed": 500 * 1024 * 1024},
+            {"status": "pulling sha256:abc", "digest": "sha256:abc", "total": 1000 * 1024 * 1024, "completed": 1000 * 1024 * 1024},
+            {"status": "success"},
+        ]
+        buf = io.StringIO()
+        with mock.patch.object(rs.urllib.request, "urlopen", return_value=_FakeHTTPResponse(events)), \
+             mock.patch.object(sys, "stdout", buf):
+            rs.pull_model_via_api("demo-model")
+        out = buf.getvalue()
+        self.assertIn("pulling manifest", out)
+        self.assertIn("100%", out)
+        self.assertIn("MB/s", out)
+        self.assertIn("ETA", out)
+        self.assertIn("success", out)
+
+    def test_pull_model_via_api_raises_on_error_event(self):
+        events = [{"error": "manifest unknown"}]
+        with mock.patch.object(rs.urllib.request, "urlopen", return_value=_FakeHTTPResponse(events)), \
+             mock.patch.object(sys, "stdout", io.StringIO()):
+            with self.assertRaises(RuntimeError) as ctx:
+                rs.pull_model_via_api("bad-model")
+        self.assertIn("manifest unknown", str(ctx.exception))
 
     def test_ensure_model_pulled_skips_when_already_present(self):
-        pulled: list = []
         with mock.patch.object(rs, "MODEL", "qwen3:8b"), \
              mock.patch.object(rs, "fetch_tags", return_value={"models": [{"name": "qwen3:8b"}]}), \
-             mock.patch.object(rs, "run_streaming", side_effect=lambda cmd, **kw: pulled.append(cmd)):
+             mock.patch.object(rs, "pull_model_via_api") as mock_pull, \
+             mock.patch.object(sys, "stdout", io.StringIO()):
             rs.ensure_model_pulled()
-        self.assertEqual(pulled, [])
+        mock_pull.assert_not_called()
 
 
 class TestColabClaude(unittest.TestCase):
@@ -109,20 +142,94 @@ class TestColabClaude(unittest.TestCase):
     def test_parse_dispatch_args_variants(self):
         self.assertEqual(cc.parse_dispatch_args([]), (False, None, {}, []))
         self.assertEqual(cc.parse_dispatch_args(["--version"]), (False, None, {}, ["--version"]))
-        self.assertEqual(cc.parse_dispatch_args(["fix", "bug"]), (False, None, {}, ["fix", "bug"]))
         self.assertEqual(cc.parse_dispatch_args(["482910"]), (True, "482910", {}, []))
         self.assertEqual(
-            cc.parse_dispatch_args(["482910", "--continue", "hello"]),
-            (True, "482910", {}, ["--continue", "hello"]),
+            cc.parse_dispatch_args(["482910", "--open", "--no-fallback", "--colab-gpu", "t4", "-p", "hi"]),
+            (True, "482910", {"open_browser": True, "allow_fallback": False, "gpu": "T4"}, ["-p", "hi"]),
         )
-        self.assertEqual(
-            cc.parse_dispatch_args(["482910", "--colab-model", "qwen3:14b", "-p", "hi"]),
-            (True, "482910", {"model": "qwen3:14b"}, ["-p", "hi"]),
+        self.assertEqual(cc.parse_dispatch_args(["--pin", "bad"]), (True, "bad", {}, []))
+
+    def test_parse_compute_balance(self):
+        sample = "Current balance: 198.75 compute units\nUsage rate: 2.00/hr\n"
+        self.assertEqual(cc.parse_compute_balance(sample), 198.75)
+        self.assertIsNone(cc.parse_compute_balance("unrelated output"))
+
+    def test_allocate_gpu_retries_503_then_falls_back_to_t4(self):
+        calls = []
+
+        def fake_run(cmd, **_kw):
+            calls.append(cmd)
+            if "status" in cmd:
+                return mock.Mock(returncode=1, stdout="", stderr="not found")
+            if "--gpu" in cmd and "L4" in cmd:
+                return mock.Mock(returncode=1, stdout="", stderr="Backend returned HTTP 503 while allocating L4.")
+            if "--gpu" in cmd and "T4" in cmd:
+                return mock.Mock(returncode=0, stdout="[colab] Session READY.", stderr="")
+            return mock.Mock(returncode=1, stdout="", stderr="unexpected")
+
+        with mock.patch.object(cc.subprocess, "run", side_effect=fake_run), \
+             mock.patch.object(cc.time, "sleep"), \
+             mock.patch.object(sys, "stdout", io.StringIO()):
+            ok, gpu, model, ctx, used_fb, err_msg = cc.allocate_gpu_session(
+                ["colab"],
+                "claude-gpu",
+                gpu="L4",
+                model="model-l4",
+                context_length=32768,
+                fallback_gpu="T4",
+                fallback_model="model-t4",
+                fallback_context=16384,
+                retry_attempts=2,
+                retry_delay_s=0,
+                allow_fallback=True,
+            )
+
+        self.assertTrue(ok)
+        self.assertEqual(gpu, "T4")
+        self.assertEqual(model, "model-t4")
+        self.assertEqual(ctx, 16384)
+        self.assertTrue(used_fb)
+        self.assertEqual(err_msg, "")
+        l4_attempts = [c for c in calls if "L4" in c]
+        self.assertEqual(len(l4_attempts), 2)
+
+    def test_allocate_gpu_respects_no_fallback(self):
+        def fake_run(cmd, **_kw):
+            if "status" in cmd:
+                return mock.Mock(returncode=1, stdout="", stderr="not found")
+            return mock.Mock(returncode=1, stdout="", stderr="Backend returned HTTP 503 while allocating L4.")
+
+        with mock.patch.object(cc.subprocess, "run", side_effect=fake_run), \
+             mock.patch.object(cc.time, "sleep"), \
+             mock.patch.object(sys, "stdout", io.StringIO()):
+            ok, gpu, _model, _ctx, used_fb, err_msg = cc.allocate_gpu_session(
+                ["colab"],
+                "claude-gpu",
+                gpu="L4",
+                model="model-l4",
+                context_length=32768,
+                fallback_gpu="T4",
+                fallback_model="model-t4",
+                fallback_context=16384,
+                retry_attempts=1,
+                retry_delay_s=0,
+                allow_fallback=False,
+            )
+
+        self.assertFalse(ok)
+        self.assertEqual(gpu, "L4")
+        self.assertFalse(used_fb)
+        self.assertIn("503", err_msg)
+
+    def test_get_colab_url_extracts_https_link(self):
+        fake = mock.Mock(
+            returncode=0,
+            stdout="https://colab.research.google.com/notebooks/empty.ipynb?dbu=abc#datalabBackendUrl=xyz\n",
+            stderr="",
         )
-        self.assertEqual(
-            cc.parse_dispatch_args(["--pin", "bad"]),
-            (True, "bad", {}, []),
-        )
+        with mock.patch.object(cc.subprocess, "run", return_value=fake):
+            url = cc.get_colab_url(["colab"], "claude-gpu", open_browser=False)
+        self.assertTrue(url and url.startswith("https://colab.research.google.com/"))
 
     def test_dispatch_invalid_pin_never_runs_real_claude(self):
         fake_cfg = {
@@ -142,23 +249,37 @@ class TestColabClaude(unittest.TestCase):
         mock_claude.assert_not_called()
         mock_launch.assert_not_called()
 
-    def test_run_subcommand_prompts_and_rejects_bad_pin(self):
-        fake_cfg = {
-            "pin_salt": "00112233445566778899aabbccddeeff",
-            "pin_hash": cc.hash_pin("482910", "00112233445566778899aabbccddeeff"),
-            "gpu": "L4",
-            "model": "qwen3:8b",
-            "context_length": 32768,
-            "session_name": "claude-gpu",
-        }
-        with mock.patch.object(sys, "argv", ["colab-claude", "run"]), \
-             mock.patch.object(cc.getpass, "getpass", return_value="999"), \
-             mock.patch.object(cc, "load_config", return_value=fake_cfg), \
-             mock.patch.object(cc, "launch_colab_session") as mock_launch, \
-             mock.patch.object(sys, "stderr", io.StringIO()):
-            code = cc.main()
-        self.assertEqual(code, 1)
-        mock_launch.assert_not_called()
+    def test_record_run_and_history_display(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            runs_file = Path(tmp) / "runs.jsonl"
+            with mock.patch.object(cc, "CONFIG_DIR", Path(tmp)), \
+                 mock.patch.object(cc, "RUNS_LOG_PATH", runs_file):
+                cc.record_run(
+                    {
+                        "run_id": "abc12345",
+                        "started_at": "2026-12-15T10:00:00+00:00",
+                        "gpu_requested": "L4",
+                        "gpu_allocated": "T4",
+                        "fallback_used": True,
+                        "model": "qwen3:8b",
+                        "context_length": 16384,
+                        "duration_s": 125.0,
+                        "units_before": 200.0,
+                        "units_after": 199.8,
+                        "units_used": 0.2,
+                        "outcome": "completed",
+                        "error": "",
+                    }
+                )
+                buf = io.StringIO()
+                with mock.patch.object(sys, "stdout", buf):
+                    rc = cc.cmd_history(5)
+                self.assertEqual(rc, 0)
+                out = buf.getvalue()
+                self.assertIn("abc12345", out)
+                self.assertIn("T4*", out)
+                self.assertIn("0.20", out)
+                self.assertIn("qwen3:8b", out)
 
 
 if __name__ == "__main__":

@@ -1,18 +1,19 @@
 """PIN-protected Google Colab GPU launcher for local Claude Code (Windows + Linux/Ubuntu).
 
-Usage from cmd / PowerShell / bash / zsh:
-  claude <6-digit-pin> [extra claude args...]
-  claude --colab <6-digit-pin> [--colab-model MODEL] [--colab-gpu L4] [extra claude args...]
-  claude [normal args without PIN]  -> runs normal Claude Code directly
+Features:
+- Secret 6-digit PIN gate (salted PBKDF2-HMAC-SHA256 hash stored locally)
+- Automatic HTTP 503 retry + optional automatic GPU fallback (e.g. L4 -> T4)
+- Full live visibility: 5-phase progress, clickable Colab browser URL (`--open`),
+  live GPU/VRAM/disk stats, live model download progress bar (GB, MB/s, ETA)
+- Guaranteed auto-stop on exit / Ctrl+C / terminal close + before/after credit accounting
+- Structured local run history (`~/.colab-claude/runs.jsonl`, never logs secrets)
+- Live inspection commands: `url`, `logs`, `history`, `credits`, `status`, `stop`, `config`, `test`
 
-Management commands:
-  colab-claude set-pin
-  colab-claude login
-  colab-claude credits
-  colab-claude status
-  colab-claude stop [--all]
-  colab-claude config [--model NAME] [--gpu TYPE] [--context N] [--port N] [--session NAME]
-  colab-claude test
+Usage:
+  claude <6-digit-pin> [--open] [--no-fallback] [--colab-gpu L4|T4] [--colab-model NAME] [claude args...]
+  colab-claude <6-digit-pin> [...]
+  colab-claude run [6-digit-pin] [--open] [...]
+  claude [normal args without PIN]  -> runs normal Claude Code directly
 """
 
 from __future__ import annotations
@@ -20,6 +21,7 @@ from __future__ import annotations
 import argparse
 import atexit
 import ctypes
+from datetime import datetime, timezone
 import getpass
 import hashlib
 import hmac
@@ -35,8 +37,8 @@ import socket
 import subprocess
 import sys
 import time
-import urllib.error
 import urllib.request
+import uuid
 
 IS_WIN = sys.platform == "win32"
 
@@ -44,7 +46,12 @@ APP_DIR = Path(__file__).resolve().parent
 REMOTE_SETUP_SCRIPT = APP_DIR / "remote_setup.py"
 CONFIG_DIR = Path.home() / ".colab-claude"
 CONFIG_PATH = CONFIG_DIR / "config.json"
+RUNS_LOG_PATH = CONFIG_DIR / "runs.jsonl"
 WRAPPER_DIR = CONFIG_DIR / "bin"
+
+PIN_RE = re.compile(r"^\d{6}$")
+BALANCE_RE = re.compile(r"Current balance:\s*([0-9]+(?:\.[0-9]+)?)\s*compute units", re.IGNORECASE)
+PBKDF2_ITERS = 200_000
 
 
 def _default_config() -> dict:
@@ -52,6 +59,12 @@ def _default_config() -> dict:
         "gpu": "L4",
         "model": "hf.co/mradermacher/gemma-4-26B-A4B-it-SOMPOA-heresy-i1-GGUF:Q4_K_M",
         "context_length": 32768,
+        "fallback_gpu": "T4",
+        "fallback_model": "hf.co/mradermacher/gemma-4-26B-A4B-it-SOMPOA-heresy-i1-GGUF:Q3_K_M",
+        "fallback_context": 16384,
+        "retry_attempts": 2,
+        "retry_delay_s": 5,
+        "open_browser": False,
         "session_name": "claude-gpu",
         "local_port": 11435,
         "ssh_key": str(Path.home() / ".ssh" / "id_ed25519_colab"),
@@ -84,16 +97,29 @@ def _default_config() -> dict:
     return cfg
 
 
-PIN_RE = re.compile(r"^\d{6}$")
-PBKDF2_ITERS = 200_000
-
-
 def log(msg: str) -> None:
-    print(f"[colab-claude] {msg}", flush=True)
+    ts = time.strftime("%H:%M:%S")
+    print(f"[colab-claude {ts}] {msg}", flush=True)
+
+
+def phase(step: int, total: int, title: str) -> None:
+    print(f"\n=== [{step}/{total}] {title} ===", flush=True)
 
 
 def err(msg: str) -> None:
-    print(f"[colab-claude] {msg}", file=sys.stderr, flush=True)
+    ts = time.strftime("%H:%M:%S")
+    print(f"[colab-claude {ts}] ERROR: {msg}", file=sys.stderr, flush=True)
+
+
+def format_duration(seconds: float) -> str:
+    total = max(0, int(round(seconds)))
+    mins, secs = divmod(total, 60)
+    hrs, mins = divmod(mins, 60)
+    if hrs:
+        return f"{hrs}h {mins:02d}m {secs:02d}s"
+    if mins:
+        return f"{mins}m {secs:02d}s"
+    return f"{secs}s"
 
 
 def load_config() -> dict:
@@ -116,6 +142,16 @@ def save_config(cfg: dict) -> None:
             os.chmod(CONFIG_PATH, 0o600)
         except OSError:
             pass
+
+
+def record_run(event: dict) -> None:
+    """Appends a non-sensitive structured session summary to runs.jsonl."""
+    try:
+        CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+        with RUNS_LOG_PATH.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(event) + "\n")
+    except OSError:
+        pass
 
 
 def hash_pin(pin: str, salt_hex: str) -> str:
@@ -141,7 +177,6 @@ def _is_in_wrapper_dir(path_str: str) -> bool:
 
 
 def _find_in_path_excluding_wrapper(name: str) -> str | None:
-    """Finds an executable on PATH while skipping our own ~/.local/bin wrapper."""
     path_env = os.environ.get("PATH", "")
     dirs = path_env.split(os.pathsep)
     wrapper_resolved = WRAPPER_DIR.resolve() if WRAPPER_DIR.exists() else WRAPPER_DIR
@@ -212,8 +247,7 @@ def resolve_real_claude(cfg: dict) -> list[str]:
 
     raise FileNotFoundError(
         "Could not locate the real Claude Code binary. "
-        "Install Claude Code (`npm install -g @anthropic-ai/claude-code`) "
-        "or set its path in ~/.colab-claude/config.json."
+        "Install Claude Code or set its path in ~/.colab-claude/config.json."
     )
 
 
@@ -264,13 +298,41 @@ def pick_local_port(preferred: int) -> int:
         return int(s.getsockname()[1])
 
 
-def ollama_is_reachable(port: int, timeout: float = 1.5) -> bool:
+def fetch_ollama_tags(port: int, timeout: float = 1.5) -> dict | None:
     url = f"http://127.0.0.1:{port}/api/tags"
     try:
         with urllib.request.urlopen(url, timeout=timeout) as resp:
-            return resp.status == 200
+            if resp.status == 200:
+                return json.loads(resp.read().decode("utf-8"))
     except Exception:
-        return False
+        return None
+    return None
+
+
+def parse_compute_balance(text: str) -> float | None:
+    match = BALANCE_RE.search(text or "")
+    if not match:
+        return None
+    try:
+        return float(match.group(1))
+    except ValueError:
+        return None
+
+
+def fetch_compute_balance(colab_cmd: list[str], *, echo: bool = False) -> float | None:
+    try:
+        res = subprocess.run(
+            [*colab_cmd, "usage"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        out = (res.stdout or "") + (res.stderr or "")
+        if echo and out.strip():
+            print(out.strip(), flush=True)
+        return parse_compute_balance(out)
+    except Exception:
+        return None
 
 
 def stop_colab_session(cfg: dict, session_name: str, *, quiet: bool = False) -> bool:
@@ -293,12 +355,112 @@ def stop_colab_session(cfg: dict, session_name: str, *, quiet: bool = False) -> 
         if attempt == 0:
             time.sleep(1.0)
     if not quiet:
-        err(f"Warning: `colab stop -s {session_name}` reported an error. Check `colab-claude status`.")
+        err(f"Warning: `colab stop -s {session_name}` failed. Check `colab-claude status`.")
     return False
 
 
+def is_capacity_503(output: str) -> bool:
+    low = (output or "").lower()
+    return "http 503" in low or "temporarily unavailable" in low or "capacity" in low
+
+
+def allocate_gpu_session(
+    colab_cmd: list[str],
+    session_name: str,
+    *,
+    gpu: str,
+    model: str,
+    context_length: int,
+    fallback_gpu: str | None,
+    fallback_model: str | None,
+    fallback_context: int | None,
+    retry_attempts: int = 2,
+    retry_delay_s: int = 5,
+    allow_fallback: bool = True,
+) -> tuple[bool, str, str, int, bool, str]:
+    """Allocates a Colab GPU with HTTP 503 retry + optional GPU fallback.
+
+    Returns (ok, active_gpu, active_model, active_context, fallback_used, error_summary).
+    """
+    check = subprocess.run(
+        [*colab_cmd, "status", "-s", session_name],
+        capture_output=True,
+        text=True,
+    )
+    if check.returncode == 0:
+        log(f"Reusing existing active Colab session '{session_name}'.")
+        return True, gpu, model, context_length, False, ""
+
+    candidates: list[tuple[str, str, int, bool]] = [(gpu, model, context_length, False)]
+    if allow_fallback and fallback_gpu and fallback_gpu.upper() != gpu.upper():
+        candidates.append(
+            (
+                fallback_gpu.upper(),
+                fallback_model or model,
+                int(fallback_context or context_length),
+                True,
+            )
+        )
+
+    last_err = ""
+    attempts = max(1, int(retry_attempts))
+
+    for cand_gpu, cand_model, cand_ctx, is_fallback in candidates:
+        if is_fallback:
+            log(
+                f"Primary GPU '{gpu}' is at capacity (HTTP 503). "
+                f"Falling back to {cand_gpu} with '{cand_model}' (context={cand_ctx})..."
+            )
+        for attempt in range(1, attempts + 1):
+            suffix = f" (attempt {attempt}/{attempts})" if attempts > 1 else ""
+            log(f"Requesting Colab {cand_gpu} GPU runtime '{session_name}'{suffix}...")
+            res = subprocess.run(
+                [*colab_cmd, "new", "-s", session_name, "--gpu", cand_gpu],
+                capture_output=True,
+                text=True,
+            )
+            combined = ((res.stdout or "") + "\n" + (res.stderr or "")).strip()
+            if combined:
+                for line in combined.splitlines():
+                    print(f"  {line}", flush=True)
+
+            if res.returncode == 0:
+                return True, cand_gpu, cand_model, cand_ctx, is_fallback, ""
+
+            last_err = combined or f"`colab new --gpu {cand_gpu}` exited with code {res.returncode}"
+            if is_capacity_503(combined) and attempt < attempts:
+                log(f"Colab {cand_gpu} returned HTTP 503; retrying in {retry_delay_s}s...")
+                time.sleep(retry_delay_s)
+                continue
+            break
+
+        if not is_capacity_503(last_err):
+            # Non-capacity failure (e.g. auth error) — do not mask by trying fallback GPU
+            break
+
+    if "terms of service" in last_err.lower():
+        err(
+            "Tip: If you have never opened Colab in your browser on this Google account, "
+            "visit https://colab.research.google.com/ once to accept the Terms of Service."
+        )
+    return False, gpu, model, context_length, False, last_err
+
+
+def get_colab_url(colab_cmd: list[str], session_name: str, *, open_browser: bool = False) -> str | None:
+    args = [*colab_cmd, "url", "-s", session_name]
+    if open_browser:
+        args.append("--open")
+    res = subprocess.run(args, capture_output=True, text=True)
+    if res.returncode != 0:
+        return None
+    for line in (res.stdout or "").splitlines():
+        s = line.strip()
+        if s.startswith("http://") or s.startswith("https://"):
+            return s
+    return (res.stdout or "").strip() or None
+
+
 def install_windows_close_handler(callback) -> object | None:
-    """Best-effort handler so closing the cmd window still stops the Colab GPU."""
     if not IS_WIN:
         return None
     try:
@@ -368,18 +530,34 @@ def launch_colab_session(
     model: str,
     gpu: str,
     context_length: int,
+    open_browser: bool,
+    allow_fallback: bool,
     extra_claude_args: list[str],
 ) -> int:
+    run_id = uuid.uuid4().hex[:8]
+    started_wall = datetime.now(timezone.utc).isoformat()
+    started_mono = time.monotonic()
+
     session_name = cfg["session_name"]
     colab_cmd = resolve_colab_cmd(cfg)
     real_claude = resolve_real_claude(cfg)
     priv_key, pub_key = ensure_ssh_key(cfg)
     local_port = pick_local_port(int(cfg.get("local_port", 11435)))
 
+    units_before = fetch_compute_balance(colab_cmd)
+    if units_before is not None:
+        log(f"Run {run_id} | Colab balance before start: {units_before:.2f} compute units")
+
     state = {
         "session_started": False,
         "tunnel_proc": None,
         "cleaned_up": False,
+        "active_gpu": gpu,
+        "active_model": model,
+        "active_context": context_length,
+        "fallback_used": False,
+        "outcome": "failed",
+        "error": "",
     }
 
     def cleanup() -> None:
@@ -399,7 +577,7 @@ def launch_colab_session(
                     pass
 
         if state["session_started"]:
-            log(f"Shutting down Colab {gpu} runtime '{session_name}'...")
+            log(f"Shutting down Colab {state['active_gpu']} runtime '{session_name}'...")
             stop_colab_session(cfg, session_name)
 
     atexit.register(cleanup)
@@ -418,26 +596,46 @@ def launch_colab_session(
                 pass
 
     try:
-        check = subprocess.run(
-            [*colab_cmd, "status", "-s", session_name],
-            capture_output=True,
-            text=True,
+        # Phase 1: Provision GPU (with retry + optional fallback)
+        phase(1, 5, f"Provisioning Colab GPU ({gpu})")
+        state["session_started"] = True
+        ok, active_gpu, active_model, active_ctx, fallback_used, alloc_err = allocate_gpu_session(
+            colab_cmd,
+            session_name,
+            gpu=gpu,
+            model=model,
+            context_length=context_length,
+            fallback_gpu=cfg.get("fallback_gpu"),
+            fallback_model=cfg.get("fallback_model"),
+            fallback_context=cfg.get("fallback_context"),
+            retry_attempts=int(cfg.get("retry_attempts", 2)),
+            retry_delay_s=int(cfg.get("retry_delay_s", 5)),
+            allow_fallback=allow_fallback,
         )
-        if check.returncode == 0:
-            log(f"Reusing existing active Colab session '{session_name}'...")
-            state["session_started"] = True
-        else:
-            log(f"Starting Colab {gpu} GPU runtime '{session_name}'...")
-            state["session_started"] = True
-            res = subprocess.run([*colab_cmd, "new", "-s", session_name, "--gpu", gpu])
-            if res.returncode != 0:
-                err(
-                    "Failed to start Colab GPU runtime. "
-                    "If you haven't signed in yet, run: colab-claude login"
-                )
-                return res.returncode
+        state["active_gpu"] = active_gpu
+        state["active_model"] = active_model
+        state["active_context"] = active_ctx
+        state["fallback_used"] = fallback_used
+        if not ok:
+            state["session_started"] = False
+            state["error"] = alloc_err[:400]
+            err("Could not allocate a Colab GPU runtime.")
+            return 1
 
-        log(f"Bootstrapping Ollama + '{model}' on Colab {gpu}...")
+        # Phase 2: Live Colab Browser URL
+        phase(2, 5, "Live Colab Session Link")
+        live_url = get_colab_url(colab_cmd, session_name, open_browser=open_browser)
+        if live_url:
+            log(f"Watch this live Colab {active_gpu} VM in your browser:")
+            print(f"  {live_url}", flush=True)
+            if not open_browser:
+                log("Tip: pass `--open` (or `colab-claude url --open`) to auto-open Colab in your browser.")
+        else:
+            log("Session active (browser URL unavailable; run `colab-claude url` to retry).")
+
+        # Phase 3: Bootstrap Ollama + Stream Model Download
+        phase(3, 5, f"Bootstrapping {active_gpu} VM & Downloading '{active_model}'")
+        t_setup = time.monotonic()
         setup_res = subprocess.run(
             [
                 *colab_cmd,
@@ -447,20 +645,22 @@ def launch_colab_session(
                 "--timeout",
                 "0",
                 "--env",
-                f"COLAB_CLAUDE_MODEL={model}",
+                f"COLAB_CLAUDE_MODEL={active_model}",
                 "--env",
-                f"COLAB_CLAUDE_CONTEXT={context_length}",
+                f"COLAB_CLAUDE_CONTEXT={active_ctx}",
                 "-f",
                 str(REMOTE_SETUP_SCRIPT),
             ]
         )
         if setup_res.returncode != 0:
-            err("Remote Ollama/model setup failed.")
+            state["error"] = f"remote_setup exited with {setup_res.returncode}"
+            err("Remote Ollama/model setup failed (see output above).")
             return setup_res.returncode
+        log(f"Remote setup & model ready in {format_duration(time.monotonic() - t_setup)}.")
 
-        log(f"Opening secure SSH tunnel to http://127.0.0.1:{local_port} ...")
+        # Phase 4: Open SSH Port-Forward Tunnel
+        phase(4, 5, f"Opening Secure SSH Tunnel -> http://127.0.0.1:{local_port}")
         proxy_cmd = _build_ssh_proxy_command(session_name, pub_key)
-
         ssh_cmd = [
             "ssh",
             "-N",
@@ -498,16 +698,24 @@ def launch_colab_session(
         while time.time() < deadline:
             if tunnel_proc.poll() is not None:
                 stderr_out = (tunnel_proc.stderr.read() if tunnel_proc.stderr else "").strip()
+                state["error"] = f"ssh tunnel exited ({tunnel_proc.returncode}): {stderr_out[:200]}"
                 err(f"SSH tunnel exited early (code {tunnel_proc.returncode}): {stderr_out}")
                 return 1
-            if ollama_is_reachable(local_port):
+            tags = fetch_ollama_tags(local_port)
+            if tags is not None:
+                models = [m.get("name", "") for m in tags.get("models", [])]
+                log(f"Tunnel connected! Remote Ollama models visible locally: {', '.join(models) or '(none)'}")
                 break
             time.sleep(0.5)
         else:
+            state["error"] = "ssh tunnel timeout"
             err("Timed out waiting for SSH tunnel to reach Colab Ollama.")
             return 1
 
-        log(f"Tunnel ready! Launching Claude Code with model '{model}' ({gpu} will auto-stop when you exit).")
+        # Phase 5: Launch Local Claude Code
+        phase(5, 5, f"Launching Claude Code ({active_gpu} | {active_model} | ctx={active_ctx})")
+        log(f"Endpoint: http://127.0.0.1:{local_port} | GPU auto-stops when you exit Claude Code.")
+        log("In another terminal you can run `colab-claude logs` or `colab-claude url --open` anytime.")
 
         claude_env = os.environ.copy()
         claude_env["ANTHROPIC_BASE_URL"] = f"http://127.0.0.1:{local_port}"
@@ -520,7 +728,7 @@ def launch_colab_session(
             a == "--model" or a.startswith("--model=") for a in extra_claude_args
         )
         if not has_model_flag:
-            claude_args.extend(["--model", model])
+            claude_args.extend(["--model", active_model])
         claude_args.extend(extra_claude_args)
 
         prev_sigint = signal.getsignal(signal.SIGINT)
@@ -531,16 +739,43 @@ def launch_colab_session(
         finally:
             signal.signal(signal.SIGINT, prev_sigint)
 
+        state["outcome"] = "completed" if exit_code == 0 else f"claude_exit_{exit_code}"
         return exit_code
     except KeyboardInterrupt:
-        err("Interrupted by user — cleaning up Colab GPU...")
+        state["outcome"] = "interrupted"
+        err("Interrupted by user — stopping Colab GPU...")
         return 130
     finally:
         cleanup()
-        try:
-            subprocess.run([*colab_cmd, "usage"], timeout=10)
-        except Exception:
-            pass
+        duration_s = round(time.monotonic() - started_mono, 1)
+        units_after = fetch_compute_balance(colab_cmd, echo=True)
+        units_used = (
+            round(max(0.0, units_before - units_after), 3)
+            if (units_before is not None and units_after is not None)
+            else None
+        )
+        if units_used is not None:
+            log(f"Session summary: duration={format_duration(duration_s)} | units_used={units_used:.2f}")
+        else:
+            log(f"Session summary: duration={format_duration(duration_s)}")
+
+        record_run(
+            {
+                "run_id": run_id,
+                "started_at": started_wall,
+                "gpu_requested": gpu,
+                "gpu_allocated": state["active_gpu"],
+                "fallback_used": state["fallback_used"],
+                "model": state["active_model"],
+                "context_length": state["active_context"],
+                "duration_s": duration_s,
+                "units_before": units_before,
+                "units_after": units_after,
+                "units_used": units_used,
+                "outcome": state["outcome"],
+                "error": state["error"],
+            }
+        )
         _ = _win_handler_ref
 
 
@@ -581,16 +816,22 @@ def parse_dispatch_args(argv: list[str]) -> tuple[bool, str | None, dict, list[s
             overrides["model"] = arg.split("=", 1)[1]
             i += 1
         elif arg == "--colab-gpu" and i + 1 < len(argv):
-            overrides["gpu"] = argv[i + 1]
+            overrides["gpu"] = argv[i + 1].upper()
             i += 2
         elif arg.startswith("--colab-gpu="):
-            overrides["gpu"] = arg.split("=", 1)[1]
+            overrides["gpu"] = arg.split("=", 1)[1].upper()
             i += 1
         elif arg == "--colab-context" and i + 1 < len(argv):
             overrides["context_length"] = int(argv[i + 1])
             i += 2
         elif arg.startswith("--colab-context="):
             overrides["context_length"] = int(arg.split("=", 1)[1])
+            i += 1
+        elif arg in ("--open", "--open-colab"):
+            overrides["open_browser"] = True
+            i += 1
+        elif arg == "--no-fallback":
+            overrides["allow_fallback"] = False
             i += 1
         else:
             passthrough.append(arg)
@@ -613,8 +854,7 @@ def cmd_dispatch(argv: list[str]) -> int:
             signal.signal(signal.SIGINT, prev_sigint)
 
     if not cfg.get("pin_hash"):
-        err("No 6-digit secret code is configured yet.")
-        err("Run: colab-claude set-pin")
+        err("No 6-digit secret code is configured yet. Run: colab-claude set-pin")
         return 1
 
     if not pin or not PIN_RE.match(pin) or not verify_pin(pin, cfg):
@@ -624,12 +864,18 @@ def cmd_dispatch(argv: list[str]) -> int:
     model = overrides.get("model", cfg["model"])
     gpu = overrides.get("gpu", cfg["gpu"])
     context_length = int(overrides.get("context_length", cfg["context_length"]))
+    open_browser = bool(overrides.get("open_browser", cfg.get("open_browser", False)))
+    # Disable automatic fallback if the user explicitly requested a specific --colab-gpu
+    default_fallback = "gpu" not in overrides
+    allow_fallback = bool(overrides.get("allow_fallback", default_fallback))
 
     return launch_colab_session(
         cfg,
         model=model,
         gpu=gpu,
         context_length=context_length,
+        open_browser=open_browser,
+        allow_fallback=allow_fallback,
         extra_claude_args=passthrough,
     )
 
@@ -650,7 +896,7 @@ def cmd_set_pin() -> int:
     cfg["pin_hash"] = hash_pin(pin1, salt_hex)
     save_config(cfg)
     log(f"Secret 6-digit code saved securely (PBKDF2-SHA256 hash) to {CONFIG_PATH}.")
-    log(f"You can now start Claude Code on Colab {cfg['gpu']} with: claude <your-6-digit-code>")
+    log(f"Launch with: claude <pin>  OR  colab-claude <pin>  OR  colab-claude run")
     return 0
 
 
@@ -667,15 +913,81 @@ def cmd_credits() -> int:
     return subprocess.run([*colab_cmd, "usage"]).returncode
 
 
+def cmd_url(open_browser: bool) -> int:
+    cfg = load_config()
+    colab_cmd = resolve_colab_cmd(cfg)
+    url = get_colab_url(colab_cmd, cfg["session_name"], open_browser=open_browser)
+    if not url:
+        err(f"No active Colab session '{cfg['session_name']}'. Run `colab-claude status`.")
+        return 1
+    print(url)
+    return 0
+
+
+def cmd_logs(lines: int) -> int:
+    cfg = load_config()
+    colab_cmd = resolve_colab_cmd(cfg)
+    session_name = cfg["session_name"]
+    inspect_code = (
+        "import subprocess\n"
+        "print('=== GPU & VRAM (nvidia-smi) ===')\n"
+        "print(subprocess.run(['nvidia-smi', '--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu', '--format=csv,noheader'], capture_output=True, text=True).stdout.strip())\n"
+        "print('\\n=== Loaded Ollama Models (ollama ps) ===')\n"
+        "print(subprocess.run(['ollama', 'ps'], capture_output=True, text=True).stdout.strip())\n"
+        f"print('\\n=== Last {int(lines)} lines of /tmp/ollama.log ===')\n"
+        "try:\n"
+        "    txt = open('/tmp/ollama.log', 'r', encoding='utf-8', errors='replace').read().splitlines()\n"
+        f"    print('\\n'.join(txt[-{int(lines)}:]))\n"
+        "except FileNotFoundError:\n"
+        "    print('(no /tmp/ollama.log yet)')\n"
+    )
+    res = subprocess.run(
+        [*colab_cmd, "exec", "-s", session_name, "--timeout", "20"],
+        input=inspect_code,
+        text=True,
+    )
+    return res.returncode
+
+
+def cmd_history(limit: int) -> int:
+    if not RUNS_LOG_PATH.exists():
+        print("No sessions recorded yet.")
+        return 0
+    rows = []
+    for line in RUNS_LOG_PATH.read_text(encoding="utf-8", errors="replace").splitlines():
+        try:
+            rows.append(json.loads(line))
+        except json.JSONDecodeError:
+            continue
+    recent = rows[-max(1, limit):]
+    if not recent:
+        print("No sessions recorded yet.")
+        return 0
+    print(f"{'RUN_ID':8}  {'STARTED (UTC)':19}  {'GPU':6}  {'DURATION':10}  {'UNITS':6}  {'OUTCOME':14}  MODEL")
+    print("-" * 96)
+    for r in recent:
+        gpu_label = f"{r.get('gpu_allocated', '?')}{'*' if r.get('fallback_used') else ''}"
+        units = f"{r['units_used']:.2f}" if r.get("units_used") is not None else "--"
+        started = str(r.get("started_at", ""))[:19].replace("T", " ")
+        dur = format_duration(float(r.get("duration_s") or 0))
+        print(
+            f"{str(r.get('run_id', ''))[:8]:8}  {started:19}  {gpu_label:6}  "
+            f"{dur:10}  {units:6}  {str(r.get('outcome', ''))[:14]:14}  {r.get('model', '')}"
+        )
+    print("\n(* = automatic fallback GPU used)")
+    return 0
+
+
 def cmd_status() -> int:
     cfg = load_config()
-    print(f"Config file   : {CONFIG_PATH}")
-    print(f"PIN configured: {'YES' if cfg.get('pin_hash') else 'NO (run: colab-claude set-pin)'}")
-    print(f"GPU           : {cfg['gpu']}")
-    print(f"Model         : {cfg['model']}")
-    print(f"Context length: {cfg['context_length']}")
-    print(f"Session name  : {cfg['session_name']}")
-    print(f"Local port    : {cfg['local_port']}")
+    print(f"Config file    : {CONFIG_PATH}")
+    print(f"PIN configured : {'YES' if cfg.get('pin_hash') else 'NO (run: colab-claude set-pin)'}")
+    print(f"Primary GPU    : {cfg['gpu']} (ctx={cfg['context_length']})")
+    print(f"Primary model  : {cfg['model']}")
+    print(f"Fallback GPU   : {cfg.get('fallback_gpu') or 'disabled'} (ctx={cfg.get('fallback_context')})")
+    print(f"Fallback model : {cfg.get('fallback_model') or '(same)'}")
+    print(f"Auto-open Colab: {cfg.get('open_browser', False)}")
+    print(f"Session name   : {cfg['session_name']} | Local port: {cfg['local_port']}")
     print("")
     colab_cmd = resolve_colab_cmd(cfg)
     return subprocess.run([*colab_cmd, "sessions"]).returncode
@@ -690,24 +1002,34 @@ def cmd_stop(stop_all: bool) -> int:
     return 0 if ok else 1
 
 
+def _parse_bool(val: str) -> bool:
+    low = val.strip().lower()
+    if low in ("1", "true", "yes", "on"):
+        return True
+    if low in ("0", "false", "no", "off"):
+        return False
+    raise argparse.ArgumentTypeError("Expected true or false")
+
+
 def cmd_config(args: argparse.Namespace) -> int:
     cfg = load_config()
     changed = False
-    if args.model:
-        cfg["model"] = args.model
-        changed = True
-    if args.gpu:
-        cfg["gpu"] = args.gpu.upper()
-        changed = True
-    if args.context:
-        cfg["context_length"] = args.context
-        changed = True
-    if args.port:
-        cfg["local_port"] = args.port
-        changed = True
-    if args.session:
-        cfg["session_name"] = args.session
-        changed = True
+    updates = {
+        "model": args.model,
+        "gpu": args.gpu.upper() if args.gpu else None,
+        "context_length": args.context,
+        "fallback_gpu": "" if args.fallback_gpu == "none" else (args.fallback_gpu.upper() if args.fallback_gpu else None),
+        "fallback_model": args.fallback_model,
+        "fallback_context": args.fallback_context,
+        "retry_attempts": args.retries,
+        "open_browser": args.open_browser,
+        "local_port": args.port,
+        "session_name": args.session,
+    }
+    for key, val in updates.items():
+        if val is not None:
+            cfg[key] = val
+            changed = True
 
     if changed:
         save_config(cfg)
@@ -772,11 +1094,9 @@ def main() -> int:
     if len(sys.argv) >= 2 and sys.argv[1] == "_dispatch":
         return cmd_dispatch(sys.argv[2:])
 
-    # Allow shorthand `colab-claude <6-digit-pin> [...]` directly
     if len(sys.argv) >= 2 and PIN_RE.match(sys.argv[1]):
         return cmd_dispatch(sys.argv[1:])
 
-    # Allow `colab-claude run [6-digit-pin] [...]`
     if len(sys.argv) >= 2 and sys.argv[1] == "run":
         rest = sys.argv[2:]
         if not rest or not PIN_RE.match(rest[0]):
@@ -790,19 +1110,33 @@ def main() -> int:
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
-    sub.add_parser("run", help="Launch Claude Code on Colab GPU (accepts 6-digit PIN or prompts)")
+    sub.add_parser("run", help="Launch Claude Code on Colab GPU (accepts 6-digit PIN or prompts; supports --open, --no-fallback)")
     sub.add_parser("set-pin", help="Set or change your secret 6-digit launch code")
     sub.add_parser("login", help="Sign in to Google Colab once (opens browser OAuth)")
     sub.add_parser("credits", help="Check your Google Colab compute units balance")
     sub.add_parser("status", help="Show current configuration and active Colab sessions")
 
+    p_url = sub.add_parser("url", help="Print or open the live Colab browser URL for the active session")
+    p_url.add_argument("--open", action="store_true", help="Open the live Colab session in your browser")
+
+    p_logs = sub.add_parser("logs", help="Show live GPU VRAM, loaded Ollama models, and Ollama server logs")
+    p_logs.add_argument("-n", "--lines", type=int, default=40, help="Number of Ollama log lines (default: 40)")
+
+    p_hist = sub.add_parser("history", help="Show recent Colab sessions and compute units spent")
+    p_hist.add_argument("-n", "--limit", type=int, default=10, help="Number of recent runs to show")
+
     p_stop = sub.add_parser("stop", help="Manually stop the Colab GPU session")
     p_stop.add_argument("--all", action="store_true", help="Stop all active Colab sessions")
 
-    p_cfg = sub.add_parser("config", help="View or update GPU, model, context length, or port")
-    p_cfg.add_argument("--model", help="Ollama model name (e.g. qwen3:8b, qwen3:14b, hf.co/...)")
-    p_cfg.add_argument("--gpu", help="Colab GPU type (e.g. T4, L4, A100)")
-    p_cfg.add_argument("--context", type=int, help="Ollama context length (default: 32768)")
+    p_cfg = sub.add_parser("config", help="View or update GPU, fallback, model, context, or browser behavior")
+    p_cfg.add_argument("--model", help="Primary Ollama model name")
+    p_cfg.add_argument("--gpu", help="Primary Colab GPU type (e.g. L4, T4, A100)")
+    p_cfg.add_argument("--context", type=int, help="Primary Ollama context length (default: 32768)")
+    p_cfg.add_argument("--fallback-gpu", help="Fallback GPU on HTTP 503 (e.g. T4, or 'none' to disable)")
+    p_cfg.add_argument("--fallback-model", help="Fallback model when falling back to smaller GPU")
+    p_cfg.add_argument("--fallback-context", type=int, help="Fallback context length (default: 16384)")
+    p_cfg.add_argument("--retries", type=int, help="Retry count on HTTP 503 before fallback (default: 2)")
+    p_cfg.add_argument("--open-browser", type=_parse_bool, help="Auto-open live Colab URL in browser (true/false)")
     p_cfg.add_argument("--port", type=int, help="Preferred local tunnel port (default: 11435)")
     p_cfg.add_argument("--session", help="Colab session name (default: claude-gpu)")
 
@@ -815,6 +1149,12 @@ def main() -> int:
         return cmd_login()
     if args.command == "credits":
         return cmd_credits()
+    if args.command == "url":
+        return cmd_url(args.open)
+    if args.command == "logs":
+        return cmd_logs(args.lines)
+    if args.command == "history":
+        return cmd_history(args.limit)
     if args.command == "status":
         return cmd_status()
     if args.command == "stop":

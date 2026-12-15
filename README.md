@@ -1,14 +1,14 @@
 # colab-claude
 
-PIN-protected **Google Colab GPU** auto-launcher for **Claude Code** (`claude`) on **Windows** and **Ubuntu / Linux**.
+PIN-protected **Google Colab GPU** auto-launcher for **Claude Code** (`claude`) on **Windows** and **Ubuntu / Linux** — with full live visibility, automatic HTTP 503 retry + GPU fallback, and guaranteed auto-shutdown to save compute units.
 
-Type `claude <your-6-digit-pin>` in your terminal to automatically:
-1. Verify your secret 6-digit PIN (stored locally as a salted PBKDF2-HMAC-SHA256 hash — never committed to Git).
-2. Provision a Google Colab GPU (**L4 24 GB** by default) via the official `google-colab-cli`.
-3. Install/start **Ollama** (`32768` context, Flash Attention, `q8_0` KV cache) and pull your coding model (`hf.co/mradermacher/gemma-4-26B-A4B-it-SOMPOA-heresy-i1-GGUF:Q4_K_M` by default) directly on the Colab VM.
-4. Open a secure SSH port-forward tunnel (`127.0.0.1:11435` -> Colab `127.0.0.1:11434`).
-5. Launch your local `claude` CLI connected to the Colab model.
-6. **Automatically shut down the Colab GPU** as soon as you exit `claude` (including on `Ctrl+C` or closing the terminal), saving your Colab compute units.
+Type `claude <6-digit-pin>`, `colab-claude <6-digit-pin>`, or `colab-claude run` to automatically:
+1. Verify your secret 6-digit PIN (salted PBKDF2-HMAC-SHA256 hash stored locally — never committed to Git).
+2. Provision a Google Colab GPU (**L4 24 GB** by default) with **automatic HTTP 503 retry + fallback to T4 16 GB** (with a T4-sized quant & 16K context) if L4 is temporarily at capacity.
+3. Print (and optionally auto-open via `--open`) the **live Colab browser URL** so you can watch the active VM directly in Colab.
+4. Stream live VM telemetry (`nvidia-smi` GPU/VRAM/disk), install `zstd`/`pciutils` + Ollama, and display a **real-time download progress bar** (`[###########-----------] 52% | GB / GB | MB/s | ETA`) via Ollama's `/api/pull` API.
+5. Open a secure SSH port-forward tunnel (`127.0.0.1:11435` -> Colab `127.0.0.1:11434`) and launch local `claude`.
+6. **Auto-stop the Colab GPU** the instant you exit `claude` (or press `Ctrl+C` / close the terminal), show exact compute units spent, and append a clean summary to `~/.colab-claude/runs.jsonl`.
 
 Running `claude` **without** a 6-digit PIN passes straight through to your normal Claude Code installation untouched.
 
@@ -16,33 +16,20 @@ Running `claude` **without** a 6-digit PIN passes straight through to your norma
 
 ## Quick Setup on Ubuntu (Second Laptop)
 
-### 1. Install prerequisites
 ```bash
 sudo apt update && sudo apt install -y git python3 python3-venv openssh-client nodejs npm
 npm install -g @anthropic-ai/claude-code
-```
 
-### 2. Clone this repo & run the installer
-```bash
 git clone https://github.com/vishnu9637/Colab-Claude.git ~/colab-claude
 cd ~/colab-claude
 chmod +x install.sh
 ./install.sh
 source ~/.bashrc
-```
 
-### 3. One-time PIN & Google Colab login
-```bash
 colab-claude set-pin
 colab-claude login
+colab-claude run --open
 ```
-
-### 4. Start coding on Colab L4
-```bash
-claude <your-6-digit-pin>
-```
-
-> **Note on Linux keyring (headless/server Ubuntu):** On Ubuntu Desktop, `google-colab-cli` stores your Google OAuth token in GNOME Keyring / Secret Service automatically. If you run on a headless server without a keyring unlocked, `colab-claude` will prompt or let you use `--auth=adc`.
 
 ---
 
@@ -58,7 +45,7 @@ Then open a **new** `cmd` or PowerShell window:
 ```bat
 colab-claude set-pin
 colab-claude login
-claude <your-6-digit-pin>
+colab-claude run --open
 ```
 
 ---
@@ -67,12 +54,17 @@ claude <your-6-digit-pin>
 
 | Command | Description |
 | :--- | :--- |
-| `claude <6-digit-pin>` | Boot Colab GPU, pull model on Colab, tunnel, run Claude Code, auto-stop GPU on exit |
-| `claude <6-digit-pin> --colab-model qwen3:14b` | Override model for a single session |
-| `claude <6-digit-pin> --colab-gpu T4` | Override GPU type for a single session |
+| `colab-claude run` | Prompt securely for PIN, boot GPU (L4 -> T4 fallback), stream download progress, launch Claude Code |
+| `colab-claude run --open` | Same as above + auto-open the live Colab VM tab in your browser |
+| `claude <6-digit-pin>` / `colab-claude <6-digit-pin>` | One-liner launch with PIN argument |
+| `claude <pin> --colab-gpu T4` | Force a specific GPU for this session |
+| `claude <pin> --no-fallback` | Require primary GPU only (do not fall back on HTTP 503) |
 | `claude` | Normal Claude Code (no Colab GPU started) |
-| `colab-claude credits` | Check remaining Google Colab compute units |
-| `colab-claude config --gpu L4 --context 32768 --model <name>` | Change default GPU / context / model |
-| `colab-claude status` | Show current config and active Colab sessions |
-| `colab-claude stop` / `colab-claude stop --all` | Manually stop any active Colab runtime |
-| `colab-claude test` | Check all local prerequisites without starting a GPU |
+| `colab-claude url --open` | Open the active Colab session in your browser anytime |
+| `colab-claude logs` | Inspect live `nvidia-smi` GPU/VRAM, `ollama ps`, and `/tmp/ollama.log` from another terminal |
+| `colab-claude history` | Show recent sessions, GPUs used, durations, and exact compute units spent |
+| `colab-claude credits` | Check current Google Colab compute-unit balance |
+| `colab-claude config --open-browser true` | Always auto-open Colab in browser on launch |
+| `colab-claude config --fallback-gpu T4` | Configure automatic fallback GPU (or `none` to disable) |
+| `colab-claude stop` / `colab-claude stop --all` | Manually stop active Colab runtime(s) |
+| `colab-claude test` | Verify all local prerequisites without starting a GPU |

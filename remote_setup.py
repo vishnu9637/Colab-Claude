@@ -1,9 +1,14 @@
 """Remote bootstrap script executed on the Google Colab GPU VM via `colab exec`.
 
-Installs required system packages (zstd, pciutils) and Ollama if missing,
-starts `ollama serve` tuned for Colab GPU VRAM, and pulls the requested model
-while streaming output cleanly through Jupyter's captured stdout.
+Provides full live visibility into every step on the Colab VM:
+1. GPU / VRAM / disk telemetry
+2. Missing system prerequisites (`zstd`, `pciutils`, `curl`)
+3. Ollama installation & server startup (tuned for GPU VRAM + Flash Attention + q8_0 KV cache)
+4. Live model download via Ollama's streaming `/api/pull` HTTP API with progress bar,
+   GB downloaded/total, transfer speed (MB/s), and ETA
 """
+
+from __future__ import annotations
 
 from collections import deque
 import json
@@ -11,19 +16,51 @@ import os
 import re
 import shutil
 import subprocess
-import sys
 import time
+import urllib.error
 import urllib.request
 
 MODEL = os.environ.get("COLAB_CLAUDE_MODEL", "qwen3:8b").strip()
 CONTEXT_LENGTH = os.environ.get("COLAB_CLAUDE_CONTEXT", "32768").strip()
 OLLAMA_HOST = "127.0.0.1:11434"
-TAGS_URL = f"http://{OLLAMA_HOST}/api/tags"
+BASE_URL = f"http://{OLLAMA_HOST}"
+TAGS_URL = f"{BASE_URL}/api/tags"
+PULL_URL = f"{BASE_URL}/api/pull"
 ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 
 
 def log(msg: str) -> None:
-    print(f"[colab-remote] {msg}", flush=True)
+    ts = time.strftime("%H:%M:%S")
+    print(f"[colab-remote {ts}] {msg}", flush=True)
+
+
+def format_bytes(num_bytes: float) -> str:
+    units = ("B", "KB", "MB", "GB", "TB")
+    val = float(max(0.0, num_bytes))
+    for unit in units:
+        if val < 1024.0 or unit == units[-1]:
+            return f"{val:.2f} {unit}" if unit in ("GB", "TB") else f"{val:.1f} {unit}"
+        val /= 1024.0
+    return f"{val:.2f} TB"
+
+
+def format_eta(seconds: float) -> str:
+    if seconds <= 0 or seconds > 86400:
+        return "--:--"
+    total = int(seconds)
+    mins, secs = divmod(total, 60)
+    hrs, mins = divmod(mins, 60)
+    if hrs:
+        return f"{hrs}h {mins:02d}m"
+    return f"{mins}m {secs:02d}s"
+
+
+def render_progress_bar(completed: int, total: int, width: int = 22) -> str:
+    if total <= 0:
+        return "[" + ("." * width) + "]"
+    ratio = min(1.0, max(0.0, completed / total))
+    filled = int(round(ratio * width))
+    return "[" + ("#" * filled) + ("-" * (width - filled)) + "]"
 
 
 def run_streaming(
@@ -32,13 +69,7 @@ def run_streaming(
     env: dict[str, str] | None = None,
     throttle_cr: bool = False,
 ) -> None:
-    """Runs a subprocess and streams its combined output to Python's sys.stdout.
-
-    Inside a Colab IPython kernel (`colab exec`), child processes inherit the
-    container's raw OS fd 1/2 rather than Jupyter's redirected `sys.stdout`.
-    Piping through Python ensures both live progress and error diagnostics
-    reach the caller's terminal.
-    """
+    """Runs a subprocess and streams combined output through Python's sys.stdout."""
     tail: deque[str] = deque(maxlen=30)
     buf: list[str] = []
     last_cr_emit = 0.0
@@ -53,7 +84,7 @@ def run_streaming(
         now = time.monotonic()
         if is_cr and throttle_cr and (now - last_cr_emit) < 2.0:
             return
-        print(clean, flush=True)
+        print(f"  | {clean}", flush=True)
         last_emitted = clean
         if is_cr:
             last_cr_emit = now
@@ -82,6 +113,7 @@ def run_streaming(
             else:
                 buf.append(ch)
         rc = proc.wait()
+
     if rc != 0:
         cmd_str = cmd if isinstance(cmd, str) else " ".join(cmd)
         detail = "\n".join(tail)
@@ -91,19 +123,32 @@ def run_streaming(
         raise RuntimeError(msg)
 
 
-def check_gpu() -> None:
+def report_vm_telemetry() -> None:
     if not shutil.which("nvidia-smi"):
         log("WARNING: nvidia-smi not found; runtime may not have a GPU attached.")
-        return
-    res = subprocess.run(
-        ["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader"],
-        capture_output=True,
-        text=True,
-    )
-    if res.returncode == 0 and res.stdout.strip():
-        log(f"GPU detected: {res.stdout.strip()}")
     else:
-        log("WARNING: nvidia-smi did not report a GPU.")
+        res = subprocess.run(
+            [
+                "nvidia-smi",
+                "--query-gpu=name,memory.total,memory.free,driver_version",
+                "--format=csv,noheader",
+            ],
+            capture_output=True,
+            text=True,
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            log(f"GPU: {res.stdout.strip()}")
+        else:
+            log("WARNING: nvidia-smi did not report an active GPU.")
+
+    try:
+        usage = shutil.disk_usage("/")
+        log(
+            f"Disk (/): {format_bytes(usage.free)} free of {format_bytes(usage.total)} "
+            f"(model cache dir: /root/.ollama/models)"
+        )
+    except OSError:
+        pass
 
 
 def fetch_tags(timeout: float = 2.0):
@@ -118,15 +163,16 @@ def fetch_tags(timeout: float = 2.0):
 
 def ensure_ollama_installed() -> None:
     if shutil.which("ollama"):
-        log("Ollama is already installed.")
+        res = subprocess.run(["ollama", "--version"], capture_output=True, text=True)
+        ver = (res.stdout or res.stderr).strip()
+        log(f"Ollama already installed ({ver or 'ok'}).")
         return
 
-    # Ollama's Linux installer extracts .tar.zst (needs zstd) and probes GPU via lspci (pciutils).
     prereqs = [("zstd", "zstd"), ("lspci", "pciutils"), ("curl", "curl")]
     missing_pkgs = [pkg for binary, pkg in prereqs if not shutil.which(binary)]
     if missing_pkgs:
         pkgs_str = " ".join(missing_pkgs)
-        log(f"Installing missing system packages on Colab VM: {pkgs_str}...")
+        log(f"Installing required system packages on Colab VM: {pkgs_str}...")
         run_streaming(
             f"DEBIAN_FRONTEND=noninteractive apt-get update -qq && "
             f"DEBIAN_FRONTEND=noninteractive apt-get install -y -qq {pkgs_str}"
@@ -136,11 +182,12 @@ def ensure_ollama_installed() -> None:
     run_streaming("curl -fsSL https://ollama.com/install.sh | sh")
     if not shutil.which("ollama"):
         raise RuntimeError("Ollama installation completed but `ollama` binary not found in PATH.")
+    log("Ollama installed successfully.")
 
 
 def ensure_ollama_running() -> None:
     if fetch_tags() is not None:
-        log("Ollama server is already running.")
+        log("Ollama server is already running on 127.0.0.1:11434.")
         return
 
     log(f"Starting Ollama server (context={CONTEXT_LENGTH}, flash_attn=1, kv_cache=q8_0)...")
@@ -167,7 +214,7 @@ def ensure_ollama_running() -> None:
     deadline = time.time() + 45
     while time.time() < deadline:
         if fetch_tags() is not None:
-            log("Ollama server is up and responding.")
+            log("Ollama server is healthy and listening on 127.0.0.1:11434.")
             return
         time.sleep(0.5)
 
@@ -179,27 +226,93 @@ def ensure_ollama_running() -> None:
     raise RuntimeError(f"Ollama server did not start in time.\nLog tail:\n{tail}")
 
 
+def pull_model_via_api(model: str) -> None:
+    """Streams Ollama's `/api/pull` JSON events and prints live GB, MB/s, and ETA."""
+    payload = json.dumps({"model": model, "stream": True}).encode("utf-8")
+    req = urllib.request.Request(
+        PULL_URL,
+        data=payload,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+
+    last_status = ""
+    last_emit_time = 0.0
+    last_emit_pct = -1
+    digest_start_time: dict[str, float] = {}
+    digest_start_bytes: dict[str, int] = {}
+
+    with urllib.request.urlopen(req, timeout=None) as resp:
+        for raw_line in resp:
+            line = raw_line.decode("utf-8", errors="replace").strip()
+            if not line:
+                continue
+            try:
+                evt = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+
+            if "error" in evt:
+                raise RuntimeError(f"Ollama pull failed for '{model}': {evt['error']}")
+
+            status = str(evt.get("status", "")).strip()
+            total = int(evt.get("total") or 0)
+            completed = int(evt.get("completed") or 0)
+            digest = str(evt.get("digest", ""))[:19]
+
+            if total > 0:
+                now = time.monotonic()
+                if digest not in digest_start_time:
+                    digest_start_time[digest] = now
+                    digest_start_bytes[digest] = completed
+                pct = int((completed / total) * 100)
+                should_emit = (
+                    completed >= total
+                    or (now - last_emit_time) >= 1.5
+                    or pct >= last_emit_pct + 5
+                )
+                if should_emit:
+                    elapsed = max(0.001, now - digest_start_time[digest])
+                    delta_bytes = max(0, completed - digest_start_bytes[digest])
+                    speed_bps = delta_bytes / elapsed
+                    speed_mbs = speed_bps / (1024 * 1024)
+                    eta = (total - completed) / speed_bps if speed_bps > 1 else 0.0
+                    bar = render_progress_bar(completed, total)
+                    log(
+                        f"Downloading {bar} {pct:3d}% | "
+                        f"{format_bytes(completed)} / {format_bytes(total)} | "
+                        f"{speed_mbs:6.1f} MB/s | ETA {format_eta(eta)}"
+                    )
+                    last_emit_time = now
+                    last_emit_pct = pct
+                    last_status = status
+            elif status and status != last_status:
+                log(f"Ollama pull: {status}")
+                last_status = status
+                last_emit_pct = -1
+
+
 def ensure_model_pulled() -> None:
     tags = fetch_tags(timeout=5.0) or {}
     installed = {m.get("name", "") for m in tags.get("models", [])}
     candidates = {MODEL, f"{MODEL}:latest"} if ":" not in MODEL else {MODEL}
     if installed & candidates:
-        log(f"Model '{MODEL}' is already present.")
+        log(f"Model '{MODEL}' is already cached on this Colab VM.")
         return
 
-    log(f"Pulling model '{MODEL}' onto Colab VM (progress streams below)...")
-    env = os.environ.copy()
-    env["OLLAMA_HOST"] = OLLAMA_HOST
-    run_streaming(["ollama", "pull", MODEL], env=env, throttle_cr=True)
-    log(f"Model '{MODEL}' pulled successfully.")
+    t0 = time.monotonic()
+    log(f"Downloading model '{MODEL}' to Colab VM (/root/.ollama/models)...")
+    pull_model_via_api(MODEL)
+    elapsed = time.monotonic() - t0
+    log(f"Model '{MODEL}' download complete in {format_eta(elapsed)}.")
 
 
 def main() -> None:
-    check_gpu()
+    report_vm_telemetry()
     ensure_ollama_installed()
     ensure_ollama_running()
     ensure_model_pulled()
-    log(f"Ready! Serving '{MODEL}' on http://{OLLAMA_HOST} (context={CONTEXT_LENGTH}).")
+    log(f"Colab VM READY! Serving '{MODEL}' on {BASE_URL} (context={CONTEXT_LENGTH}).")
 
 
 if __name__ == "__main__":
