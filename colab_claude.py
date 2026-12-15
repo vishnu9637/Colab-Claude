@@ -772,12 +772,25 @@ def main() -> int:
     if len(sys.argv) >= 2 and sys.argv[1] == "_dispatch":
         return cmd_dispatch(sys.argv[2:])
 
+    # Allow shorthand `colab-claude <6-digit-pin> [...]` directly
+    if len(sys.argv) >= 2 and PIN_RE.match(sys.argv[1]):
+        return cmd_dispatch(sys.argv[1:])
+
+    # Allow `colab-claude run [6-digit-pin] [...]`
+    if len(sys.argv) >= 2 and sys.argv[1] == "run":
+        rest = sys.argv[2:]
+        if not rest or not PIN_RE.match(rest[0]):
+            pin = getpass.getpass("Enter your 6-digit secret code: ").strip()
+            rest = ["--pin", pin, *rest]
+        return cmd_dispatch(rest)
+
     parser = argparse.ArgumentParser(
         prog="colab-claude",
         description="Manage the PIN-protected Google Colab GPU launcher for Claude Code.",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
+    sub.add_parser("run", help="Launch Claude Code on Colab GPU (accepts 6-digit PIN or prompts)")
     sub.add_parser("set-pin", help="Set or change your secret 6-digit launch code")
     sub.add_parser("login", help="Sign in to Google Colab once (opens browser OAuth)")
     sub.add_parser("credits", help="Check your Google Colab compute units balance")
