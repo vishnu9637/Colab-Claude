@@ -64,6 +64,7 @@ def _default_config() -> dict:
         "fallback_context": 16384,
         "retry_attempts": 1,
         "retry_delay_s": 5,
+        "alloc_timeout_s": 45,
         "drive_cache": True,
         "drive_models_path": "/content/drive/MyDrive/colab-claude-models",
         "open_browser": False,
@@ -366,6 +367,55 @@ def is_capacity_503(output: str) -> bool:
     return "http 503" in low or "temporarily unavailable" in low or "capacity" in low
 
 
+def _run_colab_new_with_heartbeat(
+    colab_cmd: list[str],
+    session_name: str,
+    gpu: str,
+    *,
+    timeout_s: int,
+    has_fallback: bool,
+) -> tuple[int, str, bool]:
+    """Runs `colab new` with live 10s heartbeat output and a fast-failover timeout.
+
+    `colab new` internally retries HTTP 503 with 20s/40s/80s sleeps (>3 min silent wait).
+    Capping the wait when a fallback GPU is configured lets us fail over to T4 in ~45s
+    instead of hanging silently for 3+ minutes.
+
+    Returns (returncode, combined_output, timed_out).
+    """
+    proc = subprocess.Popen(
+        [*colab_cmd, "new", "-s", session_name, "--gpu", gpu],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    start = time.monotonic()
+    next_beat = start + 10.0
+    deadline = start + max(15, int(timeout_s))
+
+    while proc.poll() is None:
+        now = time.monotonic()
+        if now >= deadline:
+            try:
+                proc.terminate()
+                out, err_txt = proc.communicate(timeout=5)
+            except Exception:
+                proc.kill()
+                out, err_txt = proc.communicate()
+            combined = ((out or "") + "\n" + (err_txt or "")).strip()
+            return 124, combined or f"Timed out after {timeout_s}s waiting for {gpu} capacity (HTTP 503).", True
+        if now >= next_beat:
+            elapsed = int(now - start)
+            suffix = f" / {timeout_s}s max before fallback" if has_fallback else f" / {timeout_s}s max"
+            log(f"Still waiting for Colab {gpu} allocation... ({elapsed}s{suffix})")
+            next_beat = now + 10.0
+        time.sleep(0.5)
+
+    out, err_txt = proc.communicate()
+    combined = ((out or "") + "\n" + (err_txt or "")).strip()
+    return proc.returncode, combined, False
+
+
 def allocate_gpu_session(
     colab_cmd: list[str],
     session_name: str,
@@ -376,11 +426,12 @@ def allocate_gpu_session(
     fallback_gpu: str | None,
     fallback_model: str | None,
     fallback_context: int | None,
-    retry_attempts: int = 2,
+    retry_attempts: int = 1,
     retry_delay_s: int = 5,
+    alloc_timeout_s: int = 45,
     allow_fallback: bool = True,
 ) -> tuple[bool, str, str, int, bool, str]:
-    """Allocates a Colab GPU with HTTP 503 retry + optional GPU fallback.
+    """Allocates a Colab GPU with live heartbeat, fast-failover timeout, and fallback.
 
     Returns (ok, active_gpu, active_model, active_context, fallback_used, error_summary).
     """
@@ -407,29 +458,45 @@ def allocate_gpu_session(
     last_err = ""
     attempts = max(1, int(retry_attempts))
 
-    for cand_gpu, cand_model, cand_ctx, is_fallback in candidates:
+    for idx, (cand_gpu, cand_model, cand_ctx, is_fallback) in enumerate(candidates):
+        has_more = idx + 1 < len(candidates)
         if is_fallback:
             log(
-                f"Primary GPU '{gpu}' is at capacity (HTTP 503). "
-                f"Falling back to {cand_gpu} with '{cand_model}' (context={cand_ctx})..."
+                f"Primary GPU '{gpu}' unavailable/busy. "
+                f"Switching to {cand_gpu} with '{cand_model}' (context={cand_ctx})..."
             )
         for attempt in range(1, attempts + 1):
             suffix = f" (attempt {attempt}/{attempts})" if attempts > 1 else ""
             log(f"Requesting Colab {cand_gpu} GPU runtime '{session_name}'{suffix}...")
-            res = subprocess.run(
-                [*colab_cmd, "new", "-s", session_name, "--gpu", cand_gpu],
-                capture_output=True,
-                text=True,
+            step_timeout = alloc_timeout_s if has_more else max(alloc_timeout_s, 120)
+            rc, combined, timed_out = _run_colab_new_with_heartbeat(
+                colab_cmd,
+                session_name,
+                cand_gpu,
+                timeout_s=step_timeout,
+                has_fallback=has_more,
             )
-            combined = ((res.stdout or "") + "\n" + (res.stderr or "")).strip()
             if combined:
                 for line in combined.splitlines():
                     print(f"  {line}", flush=True)
 
-            if res.returncode == 0:
+            if rc == 0:
                 return True, cand_gpu, cand_model, cand_ctx, is_fallback, ""
 
-            last_err = combined or f"`colab new --gpu {cand_gpu}` exited with code {res.returncode}"
+            if timed_out:
+                # Double-check if assignment completed right as we timed out
+                late = subprocess.run(
+                    [*colab_cmd, "status", "-s", session_name],
+                    capture_output=True,
+                    text=True,
+                )
+                if late.returncode == 0:
+                    return True, cand_gpu, cand_model, cand_ctx, is_fallback, ""
+                last_err = f"Timed out after {step_timeout}s waiting for {cand_gpu} capacity (HTTP 503)."
+                log(f"Colab {cand_gpu} did not allocate within {step_timeout}s (likely HTTP 503 capacity).")
+                break
+
+            last_err = combined or f"`colab new --gpu {cand_gpu}` exited with code {rc}"
             if is_capacity_503(combined) and attempt < attempts:
                 log(f"Colab {cand_gpu} returned HTTP 503; retrying in {retry_delay_s}s...")
                 time.sleep(retry_delay_s)
@@ -437,7 +504,6 @@ def allocate_gpu_session(
             break
 
         if not is_capacity_503(last_err):
-            # Non-capacity failure (e.g. auth error) — do not mask by trying fallback GPU
             break
 
     if "terms of service" in last_err.lower():
@@ -734,8 +800,9 @@ def launch_colab_session(
             fallback_gpu=cfg.get("fallback_gpu"),
             fallback_model=cfg.get("fallback_model"),
             fallback_context=cfg.get("fallback_context"),
-            retry_attempts=int(cfg.get("retry_attempts", 2)),
+            retry_attempts=int(cfg.get("retry_attempts", 1)),
             retry_delay_s=int(cfg.get("retry_delay_s", 5)),
+            alloc_timeout_s=int(cfg.get("alloc_timeout_s", 45)),
             allow_fallback=allow_fallback,
         )
         state["active_gpu"] = active_gpu

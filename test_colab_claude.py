@@ -239,17 +239,19 @@ class TestColabClaude(unittest.TestCase):
     def test_allocate_gpu_retries_503_then_falls_back_to_t4(self):
         calls = []
 
-        def fake_run(cmd, **_kw):
-            calls.append(cmd)
-            if "status" in cmd:
-                return mock.Mock(returncode=1, stdout="", stderr="not found")
-            if "--gpu" in cmd and "L4" in cmd:
-                return mock.Mock(returncode=1, stdout="", stderr="Backend returned HTTP 503 while allocating L4.")
-            if "--gpu" in cmd and "T4" in cmd:
-                return mock.Mock(returncode=0, stdout="[colab] Session READY.", stderr="")
-            return mock.Mock(returncode=1, stdout="", stderr="unexpected")
+        def fake_status(cmd, **_kw):
+            return mock.Mock(returncode=1, stdout="", stderr="not found")
 
-        with mock.patch.object(cc.subprocess, "run", side_effect=fake_run), \
+        def fake_new(_colab_cmd, _sess, gpu, **_kw):
+            calls.append(gpu)
+            if gpu == "L4":
+                return 1, "Backend returned HTTP 503 while allocating L4.", False
+            if gpu == "T4":
+                return 0, "[colab] Session READY.", False
+            return 1, "unexpected", False
+
+        with mock.patch.object(cc.subprocess, "run", side_effect=fake_status), \
+             mock.patch.object(cc, "_run_colab_new_with_heartbeat", side_effect=fake_new), \
              mock.patch.object(cc.time, "sleep"), \
              mock.patch.object(sys, "stdout", io.StringIO()):
             ok, gpu, model, ctx, used_fb, err_msg = cc.allocate_gpu_session(
@@ -272,16 +274,50 @@ class TestColabClaude(unittest.TestCase):
         self.assertEqual(ctx, 16384)
         self.assertTrue(used_fb)
         self.assertEqual(err_msg, "")
-        l4_attempts = [c for c in calls if "L4" in c]
-        self.assertEqual(len(l4_attempts), 2)
+        self.assertEqual(calls.count("L4"), 2)
+
+    def test_allocate_gpu_times_out_slow_l4_and_falls_back_fast_to_t4(self):
+        """Regression test: colab new retries 503 silently for 3+ min; timeout triggers fast T4 fallback."""
+        def fake_status(cmd, **_kw):
+            return mock.Mock(returncode=1, stdout="", stderr="not found")
+
+        def fake_new(_colab_cmd, _sess, gpu, **_kw):
+            if gpu == "L4":
+                return 124, "Timed out after 45s waiting for L4 capacity (HTTP 503).", True
+            return 0, "[colab] Session READY.", False
+
+        with mock.patch.object(cc.subprocess, "run", side_effect=fake_status), \
+             mock.patch.object(cc, "_run_colab_new_with_heartbeat", side_effect=fake_new), \
+             mock.patch.object(sys, "stdout", io.StringIO()):
+            ok, gpu, model, ctx, used_fb, _err = cc.allocate_gpu_session(
+                ["colab"],
+                "claude-gpu",
+                gpu="L4",
+                model="model-l4",
+                context_length=32768,
+                fallback_gpu="T4",
+                fallback_model="model-t4",
+                fallback_context=16384,
+                retry_attempts=1,
+                alloc_timeout_s=45,
+                allow_fallback=True,
+            )
+
+        self.assertTrue(ok)
+        self.assertEqual(gpu, "T4")
+        self.assertEqual(model, "model-t4")
+        self.assertEqual(ctx, 16384)
+        self.assertTrue(used_fb)
 
     def test_allocate_gpu_respects_no_fallback(self):
-        def fake_run(cmd, **_kw):
-            if "status" in cmd:
-                return mock.Mock(returncode=1, stdout="", stderr="not found")
-            return mock.Mock(returncode=1, stdout="", stderr="Backend returned HTTP 503 while allocating L4.")
+        def fake_status(cmd, **_kw):
+            return mock.Mock(returncode=1, stdout="", stderr="not found")
 
-        with mock.patch.object(cc.subprocess, "run", side_effect=fake_run), \
+        def fake_new(_colab_cmd, _sess, _gpu, **_kw):
+            return 1, "Backend returned HTTP 503 while allocating L4.", False
+
+        with mock.patch.object(cc.subprocess, "run", side_effect=fake_status), \
+             mock.patch.object(cc, "_run_colab_new_with_heartbeat", side_effect=fake_new), \
              mock.patch.object(cc.time, "sleep"), \
              mock.patch.object(sys, "stdout", io.StringIO()):
             ok, gpu, _model, _ctx, used_fb, err_msg = cc.allocate_gpu_session(
