@@ -120,6 +120,56 @@ class TestRemoteSetup(unittest.TestCase):
                 rs.pull_model_via_api("bad-model")
         self.assertIn("manifest unknown", str(ctx.exception))
 
+    def test_pull_model_via_api_deduplicates_100_percent_spam(self):
+        """Regression test: Ollama emits many identical completed==total frames at 100%."""
+        full = 1000 * 1024 * 1024
+        events = [
+            {"status": "pulling sha256:abc", "digest": "sha256:abc", "total": full, "completed": full}
+            for _ in range(25)
+        ]
+        buf = io.StringIO()
+        with mock.patch.object(rs.urllib.request, "urlopen", return_value=_FakeHTTPResponse(events)), \
+             mock.patch.object(sys, "stdout", buf):
+            rs.pull_model_via_api("demo-model")
+        self.assertEqual(buf.getvalue().count("100%"), 1)
+
+    def test_build_ollama_env_forces_single_parallel_slot_for_gpu_fit(self):
+        """Regression test: default OLLAMA_NUM_PARALLEL=4 multiplies KV cache 4x and spills to CPU."""
+        env = rs.build_ollama_env("/content/drive/MyDrive/colab-claude-models", "32768")
+        self.assertEqual(env["OLLAMA_NUM_PARALLEL"], "1")
+        self.assertEqual(env["OLLAMA_MAX_LOADED_MODELS"], "1")
+        self.assertEqual(env["OLLAMA_FLASH_ATTENTION"], "1")
+        self.assertEqual(env["OLLAMA_KV_CACHE_TYPE"], "q8_0")
+        self.assertEqual(env["OLLAMA_CONTEXT_LENGTH"], "32768")
+        self.assertEqual(env["OLLAMA_MODELS"], "/content/drive/MyDrive/colab-claude-models")
+
+    def test_prewarm_and_verify_gpu_warns_on_cpu_offload(self):
+        chat_resp = {
+            "eval_count": 10,
+            "eval_duration": 200_000_000,
+            "prompt_eval_count": 20,
+            "prompt_eval_duration": 100_000_000,
+        }
+
+        class _JsonResp:
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+            def read(self): return json.dumps(chat_resp).encode("utf-8")
+
+        fake_ps = mock.Mock(
+            returncode=0,
+            stdout="NAME\tID\tSIZE\tPROCESSOR\nmodel\t123\t18 GB\t65% GPU / 35% CPU\n",
+        )
+        buf = io.StringIO()
+        with mock.patch.object(rs.urllib.request, "urlopen", return_value=_JsonResp()), \
+             mock.patch.object(rs.shutil, "which", return_value="/usr/local/bin/ollama"), \
+             mock.patch.object(rs.subprocess, "run", return_value=fake_ps), \
+             mock.patch.object(sys, "stdout", buf):
+            rs.prewarm_and_verify_gpu("demo-model")
+        out = buf.getvalue()
+        self.assertIn("generate=50.0 tok/s", out)
+        self.assertIn("WARNING: Part of the model spilled onto CPU RAM", out)
+
     def test_ensure_model_pulled_skips_when_already_present(self):
         with mock.patch.object(rs, "MODEL", "qwen3:8b"), \
              mock.patch.object(rs, "fetch_tags", return_value={"models": [{"name": "qwen3:8b"}]}), \
@@ -262,6 +312,62 @@ class TestColabClaude(unittest.TestCase):
         with mock.patch.object(cc.subprocess, "run", return_value=fake):
             url = cc.get_colab_url(["colab"], "claude-gpu", open_browser=False)
         self.assertTrue(url and url.startswith("https://colab.research.google.com/"))
+
+    def test_ssh_proxy_command_includes_force_to_prevent_http_429(self):
+        """Regression test: stale sshd on Colab returns HTTP 429 unless --force is passed."""
+        cmd = cc._build_ssh_proxy_command("claude-gpu", Path("/tmp/id_ed25519_colab.pub"))
+        self.assertIn("--proxy-mode", cmd)
+        self.assertIn("--force", cmd)
+
+    def test_build_claude_env_maps_all_model_aliases_and_context_limit(self):
+        """Regression test: unmapped Haiku/Sonnet/Opus aliases cause 404 retry stalls in Claude Code."""
+        env = cc.build_claude_env(11435, "demo-model", 32768)
+        self.assertEqual(env["ANTHROPIC_BASE_URL"], "http://127.0.0.1:11435")
+        self.assertEqual(env["ANTHROPIC_AUTH_TOKEN"], "ollama")
+        self.assertEqual(env["ANTHROPIC_API_KEY"], "")
+        self.assertEqual(env["ANTHROPIC_MODEL"], "demo-model")
+        self.assertEqual(env["ANTHROPIC_DEFAULT_HAIKU_MODEL"], "demo-model")
+        self.assertEqual(env["ANTHROPIC_DEFAULT_SONNET_MODEL"], "demo-model")
+        self.assertEqual(env["ANTHROPIC_DEFAULT_OPUS_MODEL"], "demo-model")
+        self.assertEqual(env["ANTHROPIC_SMALL_FAST_MODEL"], "demo-model")
+        self.assertEqual(env["CLAUDE_CODE_SUBAGENT_MODEL"], "demo-model")
+        self.assertEqual(env["CLAUDE_CODE_MAX_CONTEXT_TOKENS"], "32768")
+        self.assertEqual(env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"], "1")
+        self.assertEqual(env["DISABLE_TELEMETRY"], "1")
+
+    def test_smoke_test_anthropic_endpoint_ok_and_failure(self):
+        class _OkResp:
+            status = 200
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+            def read(self): return json.dumps({"content": [{"type": "text", "text": "OK"}]}).encode("utf-8")
+
+        with mock.patch.object(cc.urllib.request, "urlopen", return_value=_OkResp()):
+            ok, _elapsed, detail = cc.smoke_test_anthropic_endpoint(11435, "demo-model")
+        self.assertTrue(ok)
+        self.assertEqual(detail, "OK")
+
+        with mock.patch.object(cc.urllib.request, "urlopen", side_effect=OSError("connection refused")):
+            ok, _elapsed, detail = cc.smoke_test_anthropic_endpoint(11435, "demo-model")
+        self.assertFalse(ok)
+        self.assertIn("connection refused", detail)
+
+    def test_wait_for_session_dns_retries_until_resolved(self):
+        """Regression test: fresh Colab hostnames fail DNS for several seconds after READY."""
+        calls = {"n": 0}
+
+        def fake_getaddrinfo(host, port, **_kw):
+            calls["n"] += 1
+            if calls["n"] < 3:
+                raise OSError("getaddrinfo failed")
+            return [(2, 1, 6, "", ("34.1.2.3", 443))]
+
+        with mock.patch.object(cc, "_session_hostname", return_value="8080-gpu-t4.prod.r.colab.dev"), \
+             mock.patch.object(cc.socket, "getaddrinfo", side_effect=fake_getaddrinfo), \
+             mock.patch.object(cc.time, "sleep"), \
+             mock.patch.object(sys, "stdout", io.StringIO()):
+            self.assertTrue(cc.wait_for_session_dns("claude-gpu", timeout=10.0))
+        self.assertEqual(calls["n"], 3)
 
     def test_mount_google_drive_success_and_graceful_fallback(self):
         with mock.patch.object(cc.subprocess, "run", return_value=mock.Mock(returncode=0)), \

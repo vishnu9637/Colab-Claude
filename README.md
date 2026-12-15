@@ -6,8 +6,8 @@ Type `claude <6-digit-pin>`, `colab-claude <6-digit-pin>`, or `colab-claude run`
 1. Verify your secret 6-digit PIN (salted PBKDF2-HMAC-SHA256 hash stored locally — never committed to Git).
 2. Provision a Google Colab GPU (**L4 24 GB** by default) with **automatic HTTP 503 retry + fallback to T4 16 GB** (with a T4-sized quant & 16K context) if L4 is temporarily at capacity.
 3. Print (and optionally auto-open via `--open`) the **live Colab browser URL** and mount **Google Drive** (`/content/drive/MyDrive/colab-claude-models`) so models download **once** and stay cached across future sessions (on both Windows and Ubuntu).
-4. Stream live VM telemetry (`nvidia-smi` GPU/VRAM/disk), install `zstd`/`pciutils` + Ollama, and display a **real-time download progress bar** (`[###########-----------] 52% | GB / GB | MB/s | ETA`) via Ollama's `/api/pull` API.
-5. Open a secure SSH port-forward tunnel (`127.0.0.1:11435` -> Colab `127.0.0.1:11434`) and launch local `claude`.
+4. Stream live VM telemetry (`nvidia-smi` GPU/VRAM/disk), install `zstd`/`pciutils` + Ollama (`OLLAMA_NUM_PARALLEL=1` for 100% GPU placement), display a **real-time download progress bar** (`GB / GB | MB/s | ETA`), pre-warm the model into VRAM, and verify `/v1/messages` over SSH before launching Claude Code.
+5. Open a secure SSH port-forward tunnel (`--force` to prevent HTTP 429) and launch local `claude` with all aliases (`Haiku`/`Sonnet`/`Opus`/`Subagent`) routed locally and telemetry disabled.
 6. **Auto-stop the Colab GPU** the instant you exit `claude` (or press `Ctrl+C` / close the terminal), show exact compute units spent, and append a clean summary to `~/.colab-claude/runs.jsonl`.
 
 Running `claude` **without** a 6-digit PIN passes straight through to your normal Claude Code installation untouched.

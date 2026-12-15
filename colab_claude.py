@@ -57,12 +57,12 @@ PBKDF2_ITERS = 200_000
 def _default_config() -> dict:
     cfg = {
         "gpu": "L4",
-        "model": "hf.co/mradermacher/gemma-4-26B-A4B-it-SOMPOA-heresy-i1-GGUF:Q4_K_M",
+        "model": "hf.co/mradermacher/Qwen2.5-Coder-14B-Instruct-heretic-i1-GGUF:Q4_K_M",
         "context_length": 32768,
         "fallback_gpu": "T4",
-        "fallback_model": "hf.co/mradermacher/gemma-4-26B-A4B-it-SOMPOA-heresy-i1-GGUF:Q3_K_M",
+        "fallback_model": "hf.co/bartowski/Qwen2.5-Coder-7B-Instruct-abliterated-GGUF:Q4_K_M",
         "fallback_context": 16384,
-        "retry_attempts": 2,
+        "retry_attempts": 1,
         "retry_delay_s": 5,
         "drive_cache": True,
         "drive_models_path": "/content/drive/MyDrive/colab-claude-models",
@@ -462,6 +462,52 @@ def get_colab_url(colab_cmd: list[str], session_name: str, *, open_browser: bool
     return (res.stdout or "").strip() or None
 
 
+def _session_hostname(session_name: str) -> str | None:
+    """Reads the newly allocated Colab runtime hostname from colab-cli's sessions.json."""
+    sessions_file = Path.home() / ".config" / "colab-cli" / "sessions.json"
+    if not sessions_file.exists():
+        return None
+    try:
+        data = json.loads(sessions_file.read_text(encoding="utf-8"))
+        entry = data.get(session_name) if isinstance(data, dict) else None
+        if isinstance(entry, dict) and entry.get("url"):
+            from urllib.parse import urlparse
+
+            return urlparse(str(entry["url"])).hostname
+    except Exception:
+        return None
+    return None
+
+
+def wait_for_session_dns(session_name: str, timeout: float = 35.0) -> bool:
+    """Waits for a freshly allocated Colab runtime hostname to resolve in DNS.
+
+    Fresh Colab endpoints (`8080-gpu-...prod.r.colab.dev`) can take 3-15s to
+    propagate to local DNS after `colab new` reports READY; calling drivemount
+    or exec immediately causes NameResolutionError (Errno 11001).
+    """
+    host = _session_hostname(session_name)
+    if not host:
+        time.sleep(2.0)
+        return True
+
+    deadline = time.monotonic() + timeout
+    attempt = 0
+    while time.monotonic() < deadline:
+        attempt += 1
+        try:
+            socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
+            if attempt > 1:
+                log(f"Colab runtime DNS resolved ({host}) after {attempt} checks.")
+            return True
+        except OSError:
+            if attempt == 1:
+                log(f"Waiting for Colab runtime DNS propagation ({host})...")
+            time.sleep(1.5)
+    err(f"Timed out waiting for DNS resolution of {host}.")
+    return False
+
+
 def mount_google_drive(colab_cmd: list[str], session_name: str) -> bool:
     """Mounts Google Drive on the Colab VM so Ollama models persist across sessions."""
     log("Mounting Google Drive (/content/drive) for persistent model cache...")
@@ -497,6 +543,7 @@ def install_windows_close_handler(callback) -> object | None:
 
 
 def _build_ssh_proxy_command(session_name: str, pub_key: Path) -> str:
+    """Builds ProxyCommand with `--force` so stale SSH sessions never cause HTTP 429."""
     if IS_WIN:
         argv = [
             sys.executable.replace("\\", "/"),
@@ -504,6 +551,7 @@ def _build_ssh_proxy_command(session_name: str, pub_key: Path) -> str:
             "colab_cli.cli",
             "ssh",
             "--proxy-mode",
+            "--force",
             "-s",
             session_name,
             "-i",
@@ -516,12 +564,74 @@ def _build_ssh_proxy_command(session_name: str, pub_key: Path) -> str:
         "colab_cli.cli",
         "ssh",
         "--proxy-mode",
+        "--force",
         "-s",
         session_name,
         "-i",
         str(pub_key),
     ]
     return shlex.join(argv)
+
+
+def build_claude_env(local_port: int, model: str, context_length: int) -> dict[str, str]:
+    """Builds Claude Code env vars routing ALL aliases (Haiku/Sonnet/Opus/Subagent) to Ollama."""
+    env = os.environ.copy()
+    env.update(
+        {
+            "ANTHROPIC_BASE_URL": f"http://127.0.0.1:{local_port}",
+            "ANTHROPIC_AUTH_TOKEN": "ollama",
+            "ANTHROPIC_API_KEY": "",
+            "ANTHROPIC_MODEL": model,
+            "ANTHROPIC_DEFAULT_HAIKU_MODEL": model,
+            "ANTHROPIC_DEFAULT_SONNET_MODEL": model,
+            "ANTHROPIC_DEFAULT_OPUS_MODEL": model,
+            "ANTHROPIC_SMALL_FAST_MODEL": model,
+            "CLAUDE_CODE_SUBAGENT_MODEL": model,
+            "CLAUDE_CODE_MAX_CONTEXT_TOKENS": str(context_length),
+            "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+            "DISABLE_TELEMETRY": "1",
+            "DISABLE_ERROR_REPORTING": "1",
+            "CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS": "1",
+        }
+    )
+    return env
+
+
+def smoke_test_anthropic_endpoint(local_port: int, model: str, timeout: float = 60.0) -> tuple[bool, float, str]:
+    """Verifies the tunneled Anthropic `/v1/messages` API responds end-to-end."""
+    url = f"http://127.0.0.1:{local_port}/v1/messages"
+    body = json.dumps(
+        {
+            "model": model,
+            "max_tokens": 16,
+            "messages": [{"role": "user", "content": "Reply with OK"}],
+        }
+    ).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=body,
+        headers={
+            "Content-Type": "application/json",
+            "x-api-key": "ollama",
+            "anthropic-version": "2023-06-01",
+        },
+        method="POST",
+    )
+    t0 = time.monotonic()
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+            elapsed = time.monotonic() - t0
+            if resp.status != 200:
+                return False, elapsed, f"HTTP {resp.status}: {raw[:200]}"
+            data = json.loads(raw)
+            content = data.get("content", [])
+            snippet = ""
+            if isinstance(content, list) and content:
+                snippet = str(content[0].get("text", "") or content[0].get("thinking", "")).strip()[:60]
+            return True, elapsed, snippet or "OK"
+    except Exception as exc:
+        return False, time.monotonic() - t0, str(exc)
 
 
 def _ssh_null_device() -> str:
@@ -548,6 +658,7 @@ def launch_colab_session(
     allow_fallback: bool,
     use_drive_cache: bool,
     extra_claude_args: list[str],
+    bench_only: bool = False,
 ) -> int:
     run_id = uuid.uuid4().hex[:8]
     started_wall = datetime.now(timezone.utc).isoformat()
@@ -637,8 +748,9 @@ def launch_colab_session(
             err("Could not allocate a Colab GPU runtime.")
             return 1
 
-        # Phase 2: Live Colab Browser URL + Persistent Google Drive Cache
+        # Phase 2: Wait for DNS propagation + Live Colab Browser URL + Persistent Drive Cache
         phase(2, 5, "Live Colab Link & Persistent Model Cache")
+        wait_for_session_dns(session_name)
         live_url = get_colab_url(colab_cmd, session_name, open_browser=open_browser)
         if live_url:
             log(f"Watch this live Colab {active_gpu} VM in your browser:")
@@ -741,16 +853,28 @@ def launch_colab_session(
             err("Timed out waiting for SSH tunnel to reach Colab Ollama.")
             return 1
 
+        # Verify Anthropic `/v1/messages` works end-to-end through the SSH tunnel
+        log(f"Running Anthropic /v1/messages smoke test over tunnel ({resolved_model})...")
+        smoke_ok, smoke_s, smoke_detail = smoke_test_anthropic_endpoint(local_port, resolved_model)
+        if smoke_ok:
+            log(f"Anthropic /v1/messages smoke test PASSED in {smoke_s:.2f}s (reply: {smoke_detail!r}).")
+        else:
+            state["error"] = f"/v1/messages smoke test failed: {smoke_detail[:200]}"
+            err(f"Anthropic /v1/messages smoke test FAILED ({smoke_s:.2f}s): {smoke_detail}")
+            return 1
+
+        if bench_only:
+            state["outcome"] = "bench_ok"
+            log("Benchmark mode complete — stopping Colab GPU cleanly.")
+            return 0
+
         # Phase 5: Launch Local Claude Code
         phase(5, 5, f"Launching Claude Code ({active_gpu} | {resolved_model} | ctx={active_ctx})")
         log(f"Endpoint: http://127.0.0.1:{local_port} | GPU auto-stops when you exit Claude Code.")
+        log("All Claude aliases (Haiku/Sonnet/Opus/Subagent) routed locally; telemetry disabled.")
         log("In another terminal you can run `colab-claude logs` or `colab-claude url --open` anytime.")
 
-        claude_env = os.environ.copy()
-        claude_env["ANTHROPIC_BASE_URL"] = f"http://127.0.0.1:{local_port}"
-        claude_env["ANTHROPIC_AUTH_TOKEN"] = "ollama"
-        claude_env["ANTHROPIC_API_KEY"] = ""
-        claude_env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] = "1"
+        claude_env = build_claude_env(local_port, resolved_model, active_ctx)
 
         claude_args = list(real_claude)
         has_model_flag = any(
@@ -1078,6 +1202,25 @@ def cmd_config(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_bench(args: argparse.Namespace) -> int:
+    cfg = load_config()
+    gpu = (args.gpu or cfg["gpu"]).upper()
+    model = args.model or cfg["model"]
+    context_length = int(args.context or cfg["context_length"])
+    use_drive_cache = cfg.get("drive_cache", True) if not args.no_drive_cache else False
+    return launch_colab_session(
+        cfg,
+        model=model,
+        gpu=gpu,
+        context_length=context_length,
+        open_browser=False,
+        allow_fallback=not args.no_fallback,
+        use_drive_cache=use_drive_cache,
+        extra_claude_args=[],
+        bench_only=True,
+    )
+
+
 def cmd_test() -> int:
     cfg = load_config()
     ok = True
@@ -1179,6 +1322,13 @@ def main() -> int:
     p_cfg.add_argument("--port", type=int, help="Preferred local tunnel port (default: 11435)")
     p_cfg.add_argument("--session", help="Colab session name (default: claude-gpu)")
 
+    p_bench = sub.add_parser("bench", help="Run a live end-to-end Colab GPU + Ollama + /v1/messages speed test, then auto-stop")
+    p_bench.add_argument("--gpu", help="Override GPU for benchmark (e.g. L4, T4)")
+    p_bench.add_argument("--model", help="Override model for benchmark")
+    p_bench.add_argument("--context", type=int, help="Override context length for benchmark")
+    p_bench.add_argument("--no-fallback", action="store_true", help="Disable GPU fallback")
+    p_bench.add_argument("--no-drive-cache", action="store_true", help="Skip Google Drive mount")
+
     sub.add_parser("test", help="Verify all local prerequisites without starting a GPU")
 
     args = parser.parse_args()
@@ -1200,6 +1350,8 @@ def main() -> int:
         return cmd_stop(args.all)
     if args.command == "config":
         return cmd_config(args)
+    if args.command == "bench":
+        return cmd_bench(args)
     if args.command == "test":
         return cmd_test()
     return 0

@@ -1,11 +1,12 @@
 """Remote bootstrap script executed on the Google Colab GPU VM via `colab exec`.
 
-Provides full live visibility into every step on the Colab VM:
-1. GPU / VRAM / disk telemetry
+Provides full live visibility & GPU optimization on the Colab VM:
+1. GPU / VRAM / storage telemetry
 2. Missing system prerequisites (`zstd`, `pciutils`, `curl`)
-3. Ollama installation & server startup (tuned for GPU VRAM + Flash Attention + q8_0 KV cache)
-4. Live model download via Ollama's streaming `/api/pull` HTTP API with progress bar,
-   GB downloaded/total, transfer speed (MB/s), and ETA
+3. Ollama installation & server startup tuned for SINGLE-USER 100% GPU VRAM
+   (`OLLAMA_NUM_PARALLEL=1`, `OLLAMA_MAX_LOADED_MODELS=1`, Flash Attention, `q8_0` KV cache)
+4. Live model download via `/api/pull` JSON API (deduplicated progress bar, GB, MB/s, ETA)
+5. Model pre-warming into GPU VRAM + `ollama ps` GPU/CPU offload check + live tok/s benchmark
 """
 
 from __future__ import annotations
@@ -20,13 +21,17 @@ import time
 import urllib.error
 import urllib.request
 
-MODEL = os.environ.get("COLAB_CLAUDE_MODEL", "qwen3:8b").strip()
+MODEL = os.environ.get(
+    "COLAB_CLAUDE_MODEL",
+    "hf.co/mradermacher/Qwen2.5-Coder-14B-Instruct-heretic-i1-GGUF:Q4_K_M",
+).strip()
 CONTEXT_LENGTH = os.environ.get("COLAB_CLAUDE_CONTEXT", "32768").strip()
 MODELS_DIR = os.environ.get("COLAB_CLAUDE_MODELS_DIR", "").strip()
 OLLAMA_HOST = "127.0.0.1:11434"
 BASE_URL = f"http://{OLLAMA_HOST}"
 TAGS_URL = f"{BASE_URL}/api/tags"
 PULL_URL = f"{BASE_URL}/api/pull"
+CHAT_URL = f"{BASE_URL}/api/chat"
 ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 
 
@@ -62,6 +67,29 @@ def render_progress_bar(completed: int, total: int, width: int = 22) -> str:
     ratio = min(1.0, max(0.0, completed / total))
     filled = int(round(ratio * width))
     return "[" + ("#" * filled) + ("-" * (width - filled)) + "]"
+
+
+def build_ollama_env(models_dir: str, context_length: str) -> dict[str, str]:
+    """Builds tuned Ollama server env vars to keep the model 100% in GPU VRAM.
+
+    Critically sets OLLAMA_NUM_PARALLEL=1 and OLLAMA_MAX_LOADED_MODELS=1 so Ollama
+    does NOT allocate 4x KV cache slots (which otherwise overflows 16-24 GB GPUs
+    and forces slow CPU offloading).
+    """
+    env = os.environ.copy()
+    env.update(
+        {
+            "OLLAMA_HOST": OLLAMA_HOST,
+            "OLLAMA_MODELS": models_dir,
+            "OLLAMA_CONTEXT_LENGTH": str(context_length),
+            "OLLAMA_NUM_PARALLEL": "1",
+            "OLLAMA_MAX_LOADED_MODELS": "1",
+            "OLLAMA_FLASH_ATTENTION": "1",
+            "OLLAMA_KV_CACHE_TYPE": "q8_0",
+            "OLLAMA_KEEP_ALIVE": "60m",
+        }
+    )
+    return env
 
 
 def run_streaming(
@@ -124,6 +152,32 @@ def run_streaming(
         raise RuntimeError(msg)
 
 
+def resolve_models_dir() -> str:
+    """Returns persistent Google Drive models dir when mounted, else local VM path."""
+    if MODELS_DIR:
+        drive_root = "/content/drive/MyDrive"
+        if os.path.isdir(drive_root):
+            os.makedirs(MODELS_DIR, exist_ok=True)
+            return MODELS_DIR
+        log(f"WARNING: Google Drive not mounted at {drive_root}; falling back to local VM disk.")
+    return "/root/.ollama/models"
+
+
+def resolve_installed_model_name(model: str, tags: dict | None) -> str | None:
+    """Case-insensitive match against Ollama /api/tags; returns exact stored name or None."""
+    target = model.strip().lower()
+    candidates = {target, f"{target}:latest"} if ":" not in target else {target}
+    for entry in (tags or {}).get("models", []):
+        name = str(entry.get("name", "")).strip()
+        if name.lower() in candidates:
+            return name
+    return None
+
+
+def is_model_installed(model: str, tags: dict | None) -> bool:
+    return resolve_installed_model_name(model, tags) is not None
+
+
 def report_vm_telemetry() -> None:
     if not shutil.which("nvidia-smi"):
         log("WARNING: nvidia-smi not found; runtime may not have a GPU attached.")
@@ -151,25 +205,6 @@ def report_vm_telemetry() -> None:
         )
     except OSError:
         pass
-
-
-def resolve_models_dir() -> str:
-    """Returns persistent Google Drive models dir when mounted, else local VM path."""
-    if MODELS_DIR:
-        drive_root = "/content/drive/MyDrive"
-        if os.path.isdir(drive_root):
-            os.makedirs(MODELS_DIR, exist_ok=True)
-            return MODELS_DIR
-        log(f"WARNING: Google Drive not mounted at {drive_root}; falling back to local VM disk.")
-    return "/root/.ollama/models"
-
-
-def is_model_installed(model: str, tags: dict | None) -> bool:
-    """Case-insensitive match against Ollama /api/tags (handles HF mixed-case repo names)."""
-    installed = {str(m.get("name", "")).strip().lower() for m in (tags or {}).get("models", [])}
-    target = model.strip().lower()
-    candidates = {target, f"{target}:latest"} if ":" not in target else {target}
-    return bool(installed & candidates)
 
 
 def fetch_tags(timeout: float = 2.0):
@@ -200,7 +235,7 @@ def ensure_ollama_installed() -> None:
         )
 
     log("Installing Ollama on Colab VM...")
-    run_streaming("curl -fsSL https://ollama.com/install.sh | sh")
+    run_streaming("curl -fsSL https://ollama.com/install.sh | sh", throttle_cr=True)
     if not shutil.which("ollama"):
         raise RuntimeError("Ollama installation completed but `ollama` binary not found in PATH.")
     log("Ollama installed successfully.")
@@ -213,20 +248,10 @@ def ensure_ollama_running() -> None:
 
     models_dir = resolve_models_dir()
     log(
-        f"Starting Ollama server (context={CONTEXT_LENGTH}, flash_attn=1, "
-        f"kv_cache=q8_0, models={models_dir})..."
+        f"Starting Ollama server (num_parallel=1, context={CONTEXT_LENGTH}, "
+        f"flash_attn=1, kv_cache=q8_0, models={models_dir})..."
     )
-    env = os.environ.copy()
-    env.update(
-        {
-            "OLLAMA_HOST": OLLAMA_HOST,
-            "OLLAMA_MODELS": models_dir,
-            "OLLAMA_CONTEXT_LENGTH": CONTEXT_LENGTH,
-            "OLLAMA_FLASH_ATTENTION": "1",
-            "OLLAMA_KV_CACHE_TYPE": "q8_0",
-            "OLLAMA_KEEP_ALIVE": "30m",
-        }
-    )
+    env = build_ollama_env(models_dir, CONTEXT_LENGTH)
 
     with open("/tmp/ollama.log", "ab") as log_file:
         subprocess.Popen(
@@ -253,7 +278,7 @@ def ensure_ollama_running() -> None:
 
 
 def pull_model_via_api(model: str) -> None:
-    """Streams Ollama's `/api/pull` JSON events and prints live GB, MB/s, and ETA."""
+    """Streams Ollama's `/api/pull` JSON events with deduplicated progress bar, MB/s, and ETA."""
     payload = json.dumps({"model": model, "stream": True}).encode("utf-8")
     req = urllib.request.Request(
         PULL_URL,
@@ -265,6 +290,7 @@ def pull_model_via_api(model: str) -> None:
     last_status = ""
     last_emit_time = 0.0
     last_emit_pct = -1
+    completed_digests: set[str] = set()
     digest_start_time: dict[str, float] = {}
     digest_start_bytes: dict[str, int] = {}
 
@@ -287,6 +313,8 @@ def pull_model_via_api(model: str) -> None:
             digest = str(evt.get("digest", ""))[:19]
 
             if total > 0:
+                if completed >= total and digest in completed_digests:
+                    continue
                 now = time.monotonic()
                 if digest not in digest_start_time:
                     digest_start_time[digest] = now
@@ -294,7 +322,7 @@ def pull_model_via_api(model: str) -> None:
                 pct = int((completed / total) * 100)
                 should_emit = (
                     completed >= total
-                    or (now - last_emit_time) >= 1.5
+                    or (now - last_emit_time) >= 2.0
                     or pct >= last_emit_pct + 5
                 )
                 if should_emit:
@@ -312,32 +340,91 @@ def pull_model_via_api(model: str) -> None:
                     last_emit_time = now
                     last_emit_pct = pct
                     last_status = status
+                    if completed >= total:
+                        completed_digests.add(digest)
             elif status and status != last_status:
                 log(f"Ollama pull: {status}")
                 last_status = status
                 last_emit_pct = -1
 
 
-def ensure_model_pulled() -> None:
+def ensure_model_pulled() -> str:
     tags = fetch_tags(timeout=5.0) or {}
     models_dir = resolve_models_dir()
-    if is_model_installed(MODEL, tags):
-        log(f"Model '{MODEL}' is already cached at {models_dir} — skipping download!")
-        return
+    existing = resolve_installed_model_name(MODEL, tags)
+    if existing:
+        log(f"Model '{existing}' is already cached at {models_dir} — skipping download!")
+        return existing
 
     t0 = time.monotonic()
     log(f"Downloading model '{MODEL}' to {models_dir} (cached for future sessions)...")
     pull_model_via_api(MODEL)
     elapsed = time.monotonic() - t0
     log(f"Model '{MODEL}' download complete in {format_eta(elapsed)}.")
+    tags = fetch_tags(timeout=5.0) or {}
+    return resolve_installed_model_name(MODEL, tags) or MODEL
+
+
+def prewarm_and_verify_gpu(model: str) -> None:
+    """Loads the model into GPU VRAM before Claude Code starts and reports real tok/s & GPU %."""
+    log(f"Pre-warming '{model}' into GPU VRAM (keep_alive=60m)...")
+    t0 = time.monotonic()
+    payload = json.dumps(
+        {
+            "model": model,
+            "messages": [{"role": "user", "content": "Reply with only OK."}],
+            "stream": False,
+            "keep_alive": "60m",
+            "options": {"num_predict": 16},
+        }
+    ).encode("utf-8")
+    req = urllib.request.Request(
+        CHAT_URL,
+        data=payload,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=600) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+    except Exception as exc:
+        raise RuntimeError(f"Model pre-warm failed for '{model}': {exc}") from exc
+
+    wall = time.monotonic() - t0
+    eval_count = int(data.get("eval_count") or 0)
+    eval_ns = int(data.get("eval_duration") or 0)
+    prompt_count = int(data.get("prompt_eval_count") or 0)
+    prompt_ns = int(data.get("prompt_eval_duration") or 0)
+    gen_tps = (eval_count / (eval_ns / 1e9)) if eval_ns > 0 else 0.0
+    prefill_tps = (prompt_count / (prompt_ns / 1e9)) if prompt_ns > 0 else 0.0
+    log(
+        f"Pre-warm complete in {format_eta(wall)} | "
+        f"prefill={prefill_tps:.1f} tok/s | generate={gen_tps:.1f} tok/s"
+    )
+
+    if shutil.which("ollama"):
+        env = os.environ.copy()
+        env["OLLAMA_HOST"] = OLLAMA_HOST
+        ps = subprocess.run(["ollama", "ps"], env=env, capture_output=True, text=True)
+        out = (ps.stdout or "").strip()
+        if out:
+            log("Loaded GPU placement (`ollama ps`):")
+            for line in out.splitlines():
+                print(f"  {line}", flush=True)
+            if "CPU" in out and "100% GPU" not in out:
+                log(
+                    "WARNING: Part of the model spilled onto CPU RAM — responses will be slow! "
+                    "Lower --context (e.g. 16384) or use a smaller model/quant (e.g. Q3_K_M or qwen3:8b)."
+                )
 
 
 def main() -> None:
     report_vm_telemetry()
     ensure_ollama_installed()
     ensure_ollama_running()
-    ensure_model_pulled()
-    log(f"Colab VM READY! Serving '{MODEL}' on {BASE_URL} (context={CONTEXT_LENGTH}).")
+    active_model = ensure_model_pulled()
+    prewarm_and_verify_gpu(active_model)
+    log(f"Colab VM READY! Serving '{active_model}' on {BASE_URL} (context={CONTEXT_LENGTH}).")
 
 
 if __name__ == "__main__":
